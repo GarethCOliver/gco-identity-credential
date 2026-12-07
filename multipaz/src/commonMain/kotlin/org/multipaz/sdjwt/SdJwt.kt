@@ -1314,17 +1314,29 @@ class SdJwt private constructor(
 
         internal suspend fun applyDisclosureMetadata(
             claims: JsonObject,
-            disclosureMetadata: DisclosureMetadata,
+            disclosureMetadata: DisclosureMetadata? = null,
             digestAlgorithm: Algorithm,
             random: Random,
             saltSizeNumBits: Int,
             disclosures: MutableList<JsonArray>,
         ): JsonObject {
-            require("_sd" !in claims) {
-                "Cannot include '_sd' claim when supplying explicit DisclosureMetadata"
+            val effectiveMetadata = if (disclosureMetadata != null) {
+                require("_sd" !in claims) {
+                    "Cannot include '_sd' claim when supplying explicit DisclosureMetadata"
+                }
+                disclosureMetadata
+            } else {
+                claims["_sd"]?.let { inlineSd ->
+                    (inlineSd as? JsonObject)?.toDisclosureMetadata()
+                        ?: throw IllegalArgumentException(
+                            "Inline '_sd' claim must be a DisclosureMetadata JSON object"
+                        )
+                }
             }
-            require("cnf" !in disclosureMetadata.claimNames) {
-                "Claim 'cnf' cannot be selectively disclosed"
+            if (effectiveMetadata != null) {
+                require("cnf" !in effectiveMetadata.claimNames) {
+                    "Claim 'cnf' cannot be selectively disclosed"
+                }
             }
             return buildJsonObject {
                 mergeAndDiscloseJsonObject(
@@ -1333,7 +1345,7 @@ class SdJwt private constructor(
                     digestAlgorithm = digestAlgorithm,
                     random = random,
                     saltSizeNumBits = saltSizeNumBits,
-                    explicitMetadata = disclosureMetadata,
+                    explicitMetadata = effectiveMetadata,
                     keepCnfClear = true,
                 )
             }
@@ -1481,6 +1493,11 @@ class SdJwt private constructor(
                 if (claim.key == "_sd") continue
 
                 if (keepCnfClear && claim.key == "cnf") {
+                    if (claim.value.containsJsonKey("_sd")) {
+                        throw IllegalArgumentException(
+                            "Claim 'cnf' cannot contain '_sd' disclosure metadata"
+                        )
+                    }
                     put(claim.key, claim.value)
                     continue
                 }

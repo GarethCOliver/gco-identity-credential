@@ -77,7 +77,23 @@ sealed class DelegatePayload {
     data class Encoded(
         val arrayDisclosure: String,
         override val disclosures: List<String> = emptyList(),
-    ) : DelegatePayload()
+    ) : DelegatePayload() {
+        /**
+         * Computes the base64url-encoded digest of [arrayDisclosure] using [digestAlgorithm].
+         *
+         * The returned digest matches the `"..."` entry emitted in a `KB-SD-JWT`'s
+         * `delegate_payload` array when this payload is passed to [SdJwt.delegate] or
+         * [DelegatedSdJwt.delegate] with the same [digestAlgorithm].
+         *
+         * @param digestAlgorithm the hash algorithm to use; defaults to [Algorithm.SHA256].
+         * @return the base64url-encoded digest of [arrayDisclosure].
+         * @throws IllegalArgumentException if [digestAlgorithm] is not a supported hash algorithm.
+         * @throws CancellationException if the coroutine is cancelled.
+         */
+        @Throws(IllegalArgumentException::class, CancellationException::class)
+        suspend fun digest(digestAlgorithm: Algorithm = Algorithm.SHA256): String =
+            Crypto.digest(digestAlgorithm, arrayDisclosure.encodeToByteArray()).toBase64Url()
+    }
 
     companion object {
         /**
@@ -115,6 +131,78 @@ sealed class DelegatePayload {
             arrayDisclosure = arrayDisclosure,
             disclosures = disclosures,
         )
+
+        /**
+         * Encodes [content] into a [DelegatePayload.Encoded] entry before signing a delegation hop.
+         *
+         * Applies selective disclosure metadata (either [disclosureMetadata] when provided, or
+         * inline `_sd` [DisclosureMetadata] objects embedded in [content]), keeping any top-level
+         * `cnf` claim in the clear, and wraps the resulting object in an RFC 9901 array-element
+         * disclosure `[salt, preparedContent]`.
+         *
+         * Callers that need the `delegate_payload` digest prior to signing can call
+         * [Encoded.digest] on the returned entry and then pass the same entry to [SdJwt.delegate]
+         * or [DelegatedSdJwt.delegate].
+         *
+         * @param content the JSON object representing the delegated payload.
+         * @param disclosureMetadata optional top-level [DisclosureMetadata] to apply to [content].
+         *   When `null`, any inline `_sd` [DisclosureMetadata] objects within [content] are
+         *   applied instead.
+         * @param digestAlgorithm digest algorithm used for nested disclosure digests; defaults to
+         *   [Algorithm.SHA256].
+         * @param random [Random] source used to generate disclosure salts; defaults to
+         *   [Crypto.secureRandom].
+         * @param saltSizeNumBits salt size in bits (at least 128 and a multiple of 8); defaults to
+         *   `128`.
+         * @return an [Encoded] payload containing the outer array-element disclosure and any
+         *   generated nested disclosures.
+         * @throws IllegalArgumentException if [content] contains `_sd_alg`, if [saltSizeNumBits]
+         *   is less than 128 or not a multiple of 8, if [digestAlgorithm] is not a supported SD-JWT
+         *   hash algorithm, if [content] contains both top-level `_sd` and explicit
+         *   [disclosureMetadata], if `cnf` is marked for selective disclosure or contains `_sd`,
+         *   or if [content] exceeds the maximum JSON nesting depth.
+         * @throws CancellationException if the coroutine is cancelled.
+         */
+        @Throws(IllegalArgumentException::class, CancellationException::class)
+        suspend fun encode(
+            content: JsonObject,
+            disclosureMetadata: DisclosureMetadata? = null,
+            digestAlgorithm: Algorithm = Algorithm.SHA256,
+            random: Random = Crypto.secureRandom,
+            saltSizeNumBits: Int = 128,
+        ): Encoded {
+            require("_sd_alg" !in content) {
+                "Delegate payload must not contain '_sd_alg'"
+            }
+            require(saltSizeNumBits >= 128 && saltSizeNumBits % 8 == 0) {
+                "saltSizeNumBits must be at least 128 and a multiple of 8, got $saltSizeNumBits"
+            }
+            require(digestAlgorithm.hashAlgorithmName != null) {
+                "Unsupported digest algorithm: $digestAlgorithm"
+            }
+            val generatedDisclosures = mutableListOf<JsonArray>()
+            val preparedContent = SdJwt.applyDisclosureMetadata(
+                claims = content,
+                disclosureMetadata = disclosureMetadata,
+                digestAlgorithm = digestAlgorithm,
+                random = random,
+                saltSizeNumBits = saltSizeNumBits,
+                disclosures = generatedDisclosures,
+            )
+            val arrayDisclosureJson = preparedContent.toArrayDisclosure(
+                random.getRandomSalt(saltSizeNumBits)
+            )
+            val arrayDisclosureStr = arrayDisclosureJson.toString()
+                .encodeToByteArray()
+                .toBase64Url()
+            val childDisclosures = generatedDisclosures.map {
+                it.toString().encodeToByteArray().toBase64Url()
+            }
+            return Encoded(
+                arrayDisclosure = arrayDisclosureStr,
+                disclosures = childDisclosures,
+            )
+        }
     }
 }
 
@@ -900,11 +988,7 @@ class DelegatedSdJwt private constructor(
                             extractCnfPublicKey(payloadObj, asIllegalArgument = true)
                             hasAnyCnf = true
                         }
-                        val digest = Crypto.digest(
-                            digestAlgorithm,
-                            arrayDiscStr.encodeToByteArray(),
-                        ).toBase64Url()
-                        digestObjects.add(buildJsonObject { put("...", digest) })
+                        digestObjects.add(buildJsonObject { put("...", payload.digest(digestAlgorithm)) })
                         if (!seenDisclosures.add(arrayDiscStr)) {
                             throw IllegalArgumentException("Duplicate disclosure in delegation hop")
                         }

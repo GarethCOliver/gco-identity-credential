@@ -3183,4 +3183,294 @@ class DelegatedSdJwtTest {
             )
         }
     }
+
+    @Test
+    fun encodeDelegatePayloadAndDigestMatchesDelegationHop() = runTest {
+        val actors = createActors()
+
+        // 1. Plain payload without selective disclosures: pre-signing digest matches `delegate_payload`.
+        val closedMandate = closedPaymentMandate()
+        val encodedPlain = DelegatePayload.encode(
+            content = closedMandate,
+            random = Random(10),
+        )
+        assertEquals(emptyList(), encodedPlain.disclosures)
+        val plainDigest = encodedPlain.digest()
+
+        val delegatedPlain = actors.rootCredential.delegate(
+            signingKey = AsymmetricKey.anonymous(actors.holderKey, Algorithm.ES256),
+            nonce = "n-enc-plain",
+            audience = "https://verifier.example.org",
+            delegatePayloads = listOf(encodedPlain),
+            creationTime = actors.now,
+        ) {
+            put("expected_payload_digest", plainDigest)
+        }
+        val plainWireDigest = delegatedPlain.delegations[0]
+            .jwtBody["delegate_payload"]!!.jsonArray[0].jsonObject["..."]!!.jsonPrimitive.content
+        assertEquals(plainDigest, plainWireDigest)
+        val verifiedPlain = DelegatedSdJwt.fromCompactSerialization(delegatedPlain.compactSerialization).verify(
+            issuerKey = actors.issuer.privateKey.publicKey,
+            checkNonce = { it == "n-enc-plain" },
+            checkAudience = { it == "https://verifier.example.org" },
+            checkCreationTime = { it == actors.now },
+        )
+        assertEquals(listOf(closedMandate), verifiedPlain.finalDelegatePayloads)
+
+        // 2. Explicit DisclosureMetadata (targeted and DisclosureMetadata.All) keeps `cnf` clear.
+        val agentJwk = actors.agentKey.publicKey.toJwk()
+        val openMandate = buildJsonObject {
+            put("vct", "mandate.checkout.open.1")
+            putJsonObject("cnf") { put("jwk", agentJwk) }
+            put("max_amount", 5000)
+            putJsonArray("merchants") {
+                add(buildJsonObject { put("id", "m1") })
+                add(buildJsonObject { put("id", "m2") })
+            }
+        }
+        val targetedMeta = DisclosureMetadata(
+            claimNames = listOf("max_amount"),
+            arrayDisclosures = listOfArrayDisclosures("merchants"),
+        )
+        val encodedMeta = DelegatePayload.encode(
+            content = openMandate,
+            disclosureMetadata = targetedMeta,
+            random = Random(11),
+        )
+        assertEquals(3, encodedMeta.disclosures.size)
+        val decodedOuterMeta = decodedDisclosures(listOf(encodedMeta.arrayDisclosure)).single()[1].jsonObject
+        assertTrue("cnf" in decodedOuterMeta)
+        assertFalse("max_amount" in decodedOuterMeta)
+        val metaDigest = encodedMeta.digest()
+
+        val presentedMeta = actors.rootCredential
+            .delegate(
+                signingKey = AsymmetricKey.anonymous(actors.holderKey, Algorithm.ES256),
+                nonce = "n-enc-meta",
+                audience = "https://agent.example.org",
+                delegatePayloads = listOf(encodedMeta),
+                creationTime = actors.now - 1.seconds,
+            )
+            .also { hop ->
+                val wireDigest = hop.delegations[0]
+                    .jwtBody["delegate_payload"]!!.jsonArray[0].jsonObject["..."]!!.jsonPrimitive.content
+                assertEquals(metaDigest, wireDigest)
+            }
+            .present(
+                signingKey = AsymmetricKey.anonymous(actors.agentKey, Algorithm.ES256),
+                nonce = "n-enc-meta-kb",
+                audience = "https://merchant.example.org",
+                creationTime = actors.now,
+            )
+        val verifiedMeta = DelegatedSdJwt.fromCompactSerialization(presentedMeta.compactSerialization).verify(
+            issuerKey = actors.issuer.privateKey.publicKey,
+            checkNonce = { it == "n-enc-meta-kb" },
+            checkAudience = { it == "https://merchant.example.org" },
+            checkCreationTime = { it == actors.now },
+        )
+        assertEquals(listOf(openMandate), verifiedMeta.finalDelegatePayloads)
+
+        val encodedAll = DelegatePayload.encode(
+            content = openMandate,
+            disclosureMetadata = DisclosureMetadata.All,
+            random = Random(12),
+        )
+        val decodedOuterAll = decodedDisclosures(listOf(encodedAll.arrayDisclosure)).single()[1].jsonObject
+        assertTrue("cnf" in decodedOuterAll)
+        assertFalse(
+            decodedDisclosures(encodedAll.disclosures).any { it.size == 3 && it[1].jsonPrimitive.content == "cnf" }
+        )
+        val presentedAll = actors.rootCredential
+            .delegate(
+                signingKey = AsymmetricKey.anonymous(actors.holderKey, Algorithm.ES256),
+                nonce = "n-enc-all",
+                audience = "https://agent.example.org",
+                delegatePayloads = listOf(encodedAll),
+                creationTime = actors.now - 1.seconds,
+            )
+            .present(
+                signingKey = AsymmetricKey.anonymous(actors.agentKey, Algorithm.ES256),
+                nonce = "n-enc-all-kb",
+                audience = "https://merchant.example.org",
+                creationTime = actors.now,
+            )
+        val verifiedAll = DelegatedSdJwt.fromCompactSerialization(presentedAll.compactSerialization).verify(
+            issuerKey = actors.issuer.privateKey.publicKey,
+            checkNonce = { it == "n-enc-all-kb" },
+            checkAudience = { it == "https://merchant.example.org" },
+            checkCreationTime = { it == actors.now },
+        )
+        assertEquals(listOf(openMandate), verifiedAll.finalDelegatePayloads)
+
+        // 3. Inline `_sd` metadata (top-level and nested inside arrays/objects).
+        val inlineMandate = buildJsonObject {
+            put("vct", "mandate.checkout.open.1")
+            putJsonObject("cnf") { put("jwk", agentJwk) }
+            put("note", "priority")
+            put("_sd", DisclosureMetadata(claimNames = listOf("note")).toJsonObject())
+            putJsonArray("constraints") {
+                add(buildJsonObject {
+                    put("type", "checkout.allowed_merchants")
+                    putJsonArray("allowed") {
+                        add(buildJsonObject { put("id", "m1") })
+                        add(buildJsonObject { put("id", "m2") })
+                    }
+                    put("_sd", DisclosureMetadata(arrayDisclosures = listOfArrayDisclosures("allowed")).toJsonObject())
+                })
+            }
+        }
+        val encodedInline = DelegatePayload.encode(
+            content = inlineMandate,
+            random = Random(13),
+        )
+        assertEquals(3, encodedInline.disclosures.size)
+        val inlineDigest = encodedInline.digest()
+
+        val delegatedInline = actors.rootCredential.delegate(
+            signingKey = AsymmetricKey.anonymous(actors.holderKey, Algorithm.ES256),
+            nonce = "n-enc-inline",
+            audience = "https://agent.example.org",
+            delegatePayloads = listOf(encodedInline),
+            creationTime = actors.now,
+        )
+        val inlineWireDigest = delegatedInline.delegations[0]
+            .jwtBody["delegate_payload"]!!.jsonArray[0].jsonObject["..."]!!.jsonPrimitive.content
+        assertEquals(inlineDigest, inlineWireDigest)
+        val verifiedInline = DelegatedSdJwt.fromCompactSerialization(delegatedInline.compactSerialization).verify(
+            issuerKey = actors.issuer.privateKey.publicKey,
+            checkNonce = { it == "n-enc-inline" },
+            checkAudience = { it == "https://agent.example.org" },
+            checkCreationTime = { it == actors.now },
+            allowOpenDelegation = true,
+        )
+        val resolvedInline = verifiedInline.finalDelegatePayloads.single()
+        assertEquals("priority", resolvedInline["note"]!!.jsonPrimitive.content)
+        val resolvedAllowed = resolvedInline["constraints"]!!.jsonArray[0].jsonObject["allowed"]!!.jsonArray
+        assertEquals(2, resolvedAllowed.size)
+        assertEquals("m1", resolvedAllowed[0].jsonObject["id"]!!.jsonPrimitive.content)
+        assertEquals("m2", resolvedAllowed[1].jsonObject["id"]!!.jsonPrimitive.content)
+
+        // 4. Non-SHA256 digest algorithm (SHA-384) across nested disclosures and `digest()`.
+        val encodedSha384 = DelegatePayload.encode(
+            content = openMandate,
+            disclosureMetadata = targetedMeta,
+            digestAlgorithm = Algorithm.SHA384,
+            random = Random(14),
+        )
+        val sha384Digest = encodedSha384.digest(Algorithm.SHA384)
+        assertTrue(sha384Digest != encodedSha384.digest(Algorithm.SHA256))
+
+        val delegatedSha384 = actors.rootCredential.delegate(
+            signingKey = AsymmetricKey.anonymous(actors.holderKey, Algorithm.ES256),
+            nonce = "n-enc-sha384",
+            audience = "https://agent.example.org",
+            delegatePayloads = listOf(encodedSha384),
+            digestAlgorithm = Algorithm.SHA384,
+            creationTime = actors.now,
+        )
+        val sha384HopBody = delegatedSha384.delegations[0].jwtBody
+        assertEquals("sha-384", sha384HopBody["_sd_alg"]!!.jsonPrimitive.content)
+        assertEquals(
+            sha384Digest,
+            sha384HopBody["delegate_payload"]!!.jsonArray[0].jsonObject["..."]!!.jsonPrimitive.content,
+        )
+        val verifiedSha384 = DelegatedSdJwt.fromCompactSerialization(delegatedSha384.compactSerialization).verify(
+            issuerKey = actors.issuer.privateKey.publicKey,
+            checkNonce = { it == "n-enc-sha384" },
+            checkAudience = { it == "https://agent.example.org" },
+            checkCreationTime = { it == actors.now },
+            allowOpenDelegation = true,
+        )
+        assertEquals(listOf(openMandate), verifiedSha384.finalDelegatePayloads)
+    }
+
+    @Test
+    fun encodeDelegatePayloadRejectsInvalidInputs() = runTest {
+        val actors = createActors()
+        val agentJwk = actors.agentKey.publicKey.toJwk()
+
+        assertFailsWithMessage<IllegalArgumentException>("'_sd_alg'") {
+            DelegatePayload.encode(
+                content = buildJsonObject {
+                    put("vct", "mandate.payment.1")
+                    put("_sd_alg", "sha-256")
+                },
+            )
+        }
+        assertFailsWithMessage<IllegalArgumentException>("at least 128") {
+            DelegatePayload.encode(
+                content = closedPaymentMandate(),
+                saltSizeNumBits = 64,
+            )
+        }
+        assertFailsWithMessage<IllegalArgumentException>("multiple of 8") {
+            DelegatePayload.encode(
+                content = closedPaymentMandate(),
+                saltSizeNumBits = 130,
+            )
+        }
+        assertFailsWithMessage<IllegalArgumentException>("Unsupported digest algorithm") {
+            DelegatePayload.encode(
+                content = closedPaymentMandate(),
+                digestAlgorithm = Algorithm.ES256,
+            )
+        }
+        assertFailsWithMessage<IllegalArgumentException>("Unsupported digest algorithm") {
+            DelegatePayload.encode(
+                content = closedPaymentMandate(),
+                digestAlgorithm = Algorithm.INSECURE_SHA1,
+            )
+        }
+        assertFailsWithMessage<IllegalArgumentException>("Cannot include '_sd' claim") {
+            DelegatePayload.encode(
+                content = buildJsonObject {
+                    put("vct", "mandate.payment.1")
+                    put("_sd", DisclosureMetadata.All.toJsonObject())
+                },
+                disclosureMetadata = DisclosureMetadata.All,
+            )
+        }
+        assertFailsWithMessage<IllegalArgumentException>("Claim 'cnf' cannot be selectively disclosed") {
+            DelegatePayload.encode(
+                content = buildJsonObject {
+                    put("vct", "mandate.checkout.open.1")
+                    putJsonObject("cnf") { put("jwk", agentJwk) }
+                },
+                disclosureMetadata = DisclosureMetadata(claimNames = listOf("cnf")),
+            )
+        }
+        assertFailsWithMessage<IllegalArgumentException>("Claim 'cnf' cannot be selectively disclosed") {
+            DelegatePayload.encode(
+                content = buildJsonObject {
+                    put("vct", "mandate.checkout.open.1")
+                    putJsonObject("cnf") { put("jwk", agentJwk) }
+                    put("_sd", DisclosureMetadata(claimNames = listOf("cnf")).toJsonObject())
+                },
+            )
+        }
+        assertFailsWithMessage<IllegalArgumentException>("Inline '_sd' claim must be a DisclosureMetadata") {
+            DelegatePayload.encode(
+                content = buildJsonObject {
+                    put("vct", "mandate.payment.1")
+                    putJsonArray("_sd") { add("raw-digest") }
+                },
+            )
+        }
+        assertFailsWithMessage<IllegalArgumentException>("Claim 'cnf' cannot contain '_sd'") {
+            DelegatePayload.encode(
+                content = buildJsonObject {
+                    put("vct", "mandate.checkout.open.1")
+                    putJsonObject("cnf") {
+                        put("jwk", agentJwk)
+                        put("_sd", DisclosureMetadata(claimNames = listOf("jwk")).toJsonObject())
+                    }
+                },
+            )
+        }
+
+        val encoded = DelegatePayload.encode(content = closedPaymentMandate(), random = Random(15))
+        assertFailsWith<IllegalArgumentException> {
+            encoded.digest(Algorithm.ES256)
+        }
+    }
 }

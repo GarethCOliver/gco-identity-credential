@@ -3183,4 +3183,168 @@ class DelegatedSdJwtTest {
             )
         }
     }
+
+    @Test
+    fun createDelegateRootSupportsClearAndEncodedPayloads() = runTest {
+        val actors = createActors()
+        val openMandate = openCheckoutMandate(actors.agentKey, actors.now)
+
+        // 1. Clear payload with selective disclosure metadata, custom typ, and validity window
+        val clearRoot = SdJwt.createDelegateRoot(
+            issuerKey = actors.issuer.asymmetricKey,
+            delegatePayloads = listOf(
+                DelegatePayload.fromJsonObject(
+                    content = openMandate,
+                    disclosureMetadata = DisclosureMetadata(claimNames = listOf("constraints")),
+                )
+            ),
+            type = "vc+sd-jwt",
+            digestAlgorithm = Algorithm.SHA384,
+            random = Random(7),
+            creationTime = actors.now,
+            expiresIn = 1.days,
+        ) {
+            put("iss", "https://issuer.example.com")
+            put("vct", "com.example.delegate_root")
+        }
+
+        assertEquals("vc+sd-jwt", clearRoot.jwtHeader["typ"]!!.jsonPrimitive.content)
+        assertEquals("sha-384", clearRoot.jwtBody["_sd_alg"]!!.jsonPrimitive.content)
+        assertEquals(actors.now, clearRoot.issuedAt)
+        assertEquals(actors.now + 1.days, clearRoot.validUntil)
+        assertEquals(2, clearRoot.disclosures.size)
+
+        val verifiedClear = SdJwt.fromCompactSerialization(clearRoot.compactSerialization)
+            .verify(actors.issuer.privateKey.publicKey)
+        assertEquals("https://issuer.example.com", verifiedClear["iss"]!!.jsonPrimitive.content)
+        assertEquals("com.example.delegate_root", verifiedClear["vct"]!!.jsonPrimitive.content)
+        assertEquals(listOf(openMandate), verifiedClear["delegate_payload"]!!.jsonArray.map { it.jsonObject })
+
+        // 2. Pre-encoded array disclosure with nested disclosure and default omitted iat/exp
+        val payeeDisc = objectDisclosure(
+            name = "payee",
+            value = buildJsonObject { put("name", "Coffee Shop") },
+            salt = "salt-root-payee-123456",
+        )
+        val payeeDigest = digestOf(payeeDisc)
+        val encodedMandateObj = buildJsonObject {
+            put("vct", "mandate.payment.1")
+            putJsonArray("_sd") { add(payeeDigest) }
+        }
+        val mandateDisc = arrayDisclosure(encodedMandateObj, salt = "salt-root-mandate-1234")
+        val expectedMandateDigest = digestOf(mandateDisc)
+
+        val encodedRoot = SdJwt.createDelegateRoot(
+            issuerKey = actors.issuer.asymmetricKey,
+            delegatePayloads = listOf(
+                DelegatePayload.fromArrayDisclosure(
+                    arrayDisclosure = mandateDisc,
+                    disclosures = listOf(payeeDisc),
+                )
+            ),
+        ) {
+            put("iss", "https://issuer.example.com")
+        }
+
+        assertEquals("dc+sd-jwt", encodedRoot.jwtHeader["typ"]!!.jsonPrimitive.content)
+        assertNull(encodedRoot.issuedAt)
+        assertNull(encodedRoot.validUntil)
+        assertEquals(
+            expectedMandateDigest,
+            encodedRoot.jwtBody["delegate_payload"]!!.jsonArray[0].jsonObject["..."]!!.jsonPrimitive.content,
+        )
+
+        val verifiedEncoded = SdJwt.fromCompactSerialization(encodedRoot.compactSerialization)
+            .verify(actors.issuer.privateKey.publicKey)
+        assertEquals(
+            buildJsonObject {
+                put("vct", "mandate.payment.1")
+                putJsonObject("payee") { put("name", "Coffee Shop") }
+            },
+            verifiedEncoded["delegate_payload"]!!.jsonArray.single().jsonObject,
+        )
+
+        // 3. Rejects empty payloads, invalid salt size, and reserved claim collisions
+        assertFailsWithMessage<IllegalArgumentException>("must not be empty") {
+            SdJwt.createDelegateRoot(
+                issuerKey = actors.issuer.asymmetricKey,
+                delegatePayloads = emptyList(),
+            )
+        }
+        assertFailsWithMessage<IllegalArgumentException>("at least 128") {
+            SdJwt.createDelegateRoot(
+                issuerKey = actors.issuer.asymmetricKey,
+                delegatePayloads = listOf(DelegatePayload.fromJsonObject(closedPaymentMandate())),
+                saltSizeNumBits = 64,
+            )
+        }
+        assertFailsWithMessage<IllegalArgumentException>("reserved claim 'delegate_payload'") {
+            SdJwt.createDelegateRoot(
+                issuerKey = actors.issuer.asymmetricKey,
+                delegatePayloads = listOf(DelegatePayload.fromJsonObject(closedPaymentMandate())),
+            ) {
+                put("delegate_payload", JsonArray(emptyList()))
+            }
+        }
+        assertFailsWithMessage<IllegalArgumentException>("reserved claim '_sd_alg'") {
+            SdJwt.createDelegateRoot(
+                issuerKey = actors.issuer.asymmetricKey,
+                delegatePayloads = listOf(DelegatePayload.fromJsonObject(closedPaymentMandate())),
+            ) {
+                put("_sd_alg", "sha-256")
+            }
+        }
+    }
+
+    @Test
+    fun delegateFromDelegateRootExposesRootDelegatePayloads() = runTest {
+        val actors = createActors()
+        val rootMandate = openCheckoutMandate(actors.agentKey, actors.now)
+
+        // 1. Delegate from a 0-hop delegate_payload root and verify rootDelegatePayloads is exposed
+        val delegateRoot = SdJwt.createDelegateRoot(
+            issuerKey = actors.issuer.asymmetricKey,
+            delegatePayloads = listOf(DelegatePayload.fromJsonObject(rootMandate)),
+            creationTime = actors.now - 5.seconds,
+            random = Random(11),
+        ) {
+            put("iss", "https://issuer.example.com")
+            put("vct", "com.example.delegate_root")
+        }
+
+        val delegated = delegateRoot.delegate(
+            signingKey = AsymmetricKey.anonymous(actors.agentKey, Algorithm.ES256),
+            nonce = "delegate-root-nonce",
+            audience = "https://merchant.example.org",
+            delegatePayloads = listOf(DelegatePayload.fromJsonObject(closedCheckoutMandate())),
+            creationTime = actors.now,
+            random = Random(12),
+        )
+
+        val verified = DelegatedSdJwt.fromCompactSerialization(delegated.compactSerialization).verify(
+            issuerKey = actors.issuer.privateKey.publicKey,
+            checkNonce = { it == "delegate-root-nonce" },
+            checkAudience = { it == "https://merchant.example.org" },
+            checkCreationTime = { it == actors.now },
+        )
+        assertEquals(listOf(rootMandate), verified.rootDelegatePayloads)
+        assertEquals(listOf(closedCheckoutMandate()), verified.finalDelegatePayloads)
+
+        // 2. Plain cnf-bound root SD-JWT reports rootDelegatePayloads == null
+        val plainDelegated = actors.rootCredential.delegate(
+            signingKey = AsymmetricKey.anonymous(actors.holderKey, Algorithm.ES256),
+            nonce = "plain-root-nonce",
+            audience = "https://merchant.example.org",
+            delegatePayloads = listOf(DelegatePayload.fromJsonObject(closedPaymentMandate())),
+            creationTime = actors.now,
+            random = Random(13),
+        )
+        val verifiedPlain = DelegatedSdJwt.fromCompactSerialization(plainDelegated.compactSerialization).verify(
+            issuerKey = actors.issuer.privateKey.publicKey,
+            checkNonce = { it == "plain-root-nonce" },
+            checkAudience = { it == "https://merchant.example.org" },
+            checkCreationTime = { it == actors.now },
+        )
+        assertNull(verifiedPlain.rootDelegatePayloads)
+    }
 }

@@ -141,11 +141,15 @@ data class VerifiedDelegation(
  * @property delegations the verified `KB-SD-JWT` hops in chain order (from root toward leaf).
  * @property keyBindingBody the body of the final `KB-JWT` when the presentation is a `dSD-JWT+KB`,
  *   or `null` when it is a `dSD-JWT`.
+ * @property rootDelegatePayloads the resolved JSON objects from [DelegatedSdJwt.rootSdJwt]'s
+ *   `delegate_payload` claim when present, or `null` when the root [SdJwt] does not carry
+ *   `delegate_payload`.
  */
 data class VerifiedDelegatedSdJwt(
     val rootPayload: JsonObject,
     val delegations: List<VerifiedDelegation>,
     val keyBindingBody: JsonObject?,
+    val rootDelegatePayloads: List<JsonObject>? = null,
 ) {
     /**
      * The resolved `delegate_payload` objects from the final `KB-SD-JWT` hop in the chain.
@@ -545,7 +549,8 @@ class DelegatedSdJwt private constructor(
         allowMultipleDelegatePayloads: Boolean = false,
     ): VerifiedDelegatedSdJwt {
         val rootPayload = rootSdJwt.verify(issuerKey)
-        var currentKey = resolveRootDelegationKey(rootSdJwt, rootPayload)
+        val (rootKey, rootDelegatePayloads) = resolveRootDelegation(rootSdJwt, rootPayload)
+        var currentKey = rootKey
 
         val verifiedDelegations = mutableListOf<VerifiedDelegation>()
         for (i in delegations.indices) {
@@ -652,6 +657,7 @@ class DelegatedSdJwt private constructor(
             rootPayload = rootPayload,
             delegations = verifiedDelegations,
             keyBindingBody = keyBinding?.jwtBody,
+            rootDelegatePayloads = rootDelegatePayloads,
         )
         if (transactionData.isNotEmpty()) {
             for ((type, items) in transactionData.groupBy { it.type }) {
@@ -800,29 +806,23 @@ class DelegatedSdJwt private constructor(
             )
         }
 
-        private suspend fun createHop(
-            precedingSdJwt: SdJwt,
-            expectedSigningKey: PublicKey,
-            signingKey: AsymmetricKey,
-            nonce: String,
-            audience: String,
+        internal data class EncodedDelegatePayloads(
+            val digestObjects: List<JsonObject>,
+            val disclosures: List<String>,
+            val hasAnyCnf: Boolean,
+        )
+
+        internal suspend fun encodeDelegatePayloads(
             delegatePayloads: List<DelegatePayload>,
             digestAlgorithm: Algorithm,
-            useIssuerJwtHash: Boolean,
-            type: String?,
-            creationTime: Instant,
             random: Random,
             saltSizeNumBits: Int,
-            additionalClaimBuilderAction: JsonObjectBuilder.() -> Unit,
-        ): SdJwt {
+        ): EncodedDelegatePayloads {
             require(delegatePayloads.isNotEmpty()) {
                 "'delegatePayloads' must not be empty"
             }
             require(saltSizeNumBits >= 128 && saltSizeNumBits % 8 == 0) {
                 "saltSizeNumBits must be at least 128 and a multiple of 8, got $saltSizeNumBits"
-            }
-            require(signingKey.publicKey == expectedSigningKey) {
-                "Public part of signing key does not match key in 'cnf' claim"
             }
 
             val digestObjects = mutableListOf<JsonObject>()
@@ -861,20 +861,20 @@ class DelegatedSdJwt private constructor(
                             .toBase64Url()
                         digestObjects.add(arrayDisclosureJson.toArrayDigestElement(digestAlgorithm))
                         if (!seenDisclosures.add(arrayDisclosureStr)) {
-                            throw IllegalArgumentException("Duplicate disclosure in delegation hop")
+                            throw IllegalArgumentException("Duplicate disclosure in delegate payloads")
                         }
                         allDisclosures.add(arrayDisclosureStr)
                         for (disc in generatedDisclosures) {
                             val discStr = disc.toString().encodeToByteArray().toBase64Url()
                             if (!seenDisclosures.add(discStr)) {
-                                throw IllegalArgumentException("Duplicate disclosure in delegation hop")
+                                throw IllegalArgumentException("Duplicate disclosure in delegate payloads")
                             }
                             allDisclosures.add(discStr)
                         }
                         for (discStr in payload.disclosures) {
                             validateChildDisclosure(discStr)
                             if (!seenDisclosures.add(discStr)) {
-                                throw IllegalArgumentException("Duplicate disclosure in delegation hop")
+                                throw IllegalArgumentException("Duplicate disclosure in delegate payloads")
                             }
                             allDisclosures.add(discStr)
                         }
@@ -906,13 +906,13 @@ class DelegatedSdJwt private constructor(
                         ).toBase64Url()
                         digestObjects.add(buildJsonObject { put("...", digest) })
                         if (!seenDisclosures.add(arrayDiscStr)) {
-                            throw IllegalArgumentException("Duplicate disclosure in delegation hop")
+                            throw IllegalArgumentException("Duplicate disclosure in delegate payloads")
                         }
                         allDisclosures.add(arrayDiscStr)
                         for (discStr in payload.disclosures) {
                             validateChildDisclosure(discStr)
                             if (!seenDisclosures.add(discStr)) {
-                                throw IllegalArgumentException("Duplicate disclosure in delegation hop")
+                                throw IllegalArgumentException("Duplicate disclosure in delegate payloads")
                             }
                             allDisclosures.add(discStr)
                         }
@@ -920,12 +920,44 @@ class DelegatedSdJwt private constructor(
                 }
             }
 
-            val effectiveType = type ?: if (hasAnyCnf) TYPE_KB_SD_JWT_KB else TYPE_KB_SD_JWT
+            return EncodedDelegatePayloads(
+                digestObjects = digestObjects,
+                disclosures = allDisclosures,
+                hasAnyCnf = hasAnyCnf,
+            )
+        }
+
+        private suspend fun createHop(
+            precedingSdJwt: SdJwt,
+            expectedSigningKey: PublicKey,
+            signingKey: AsymmetricKey,
+            nonce: String,
+            audience: String,
+            delegatePayloads: List<DelegatePayload>,
+            digestAlgorithm: Algorithm,
+            useIssuerJwtHash: Boolean,
+            type: String?,
+            creationTime: Instant,
+            random: Random,
+            saltSizeNumBits: Int,
+            additionalClaimBuilderAction: JsonObjectBuilder.() -> Unit,
+        ): SdJwt {
+            require(signingKey.publicKey == expectedSigningKey) {
+                "Public part of signing key does not match key in 'cnf' claim"
+            }
+            val encoded = encodeDelegatePayloads(
+                delegatePayloads = delegatePayloads,
+                digestAlgorithm = digestAlgorithm,
+                random = random,
+                saltSizeNumBits = saltSizeNumBits,
+            )
+
+            val effectiveType = type ?: if (encoded.hasAnyCnf) TYPE_KB_SD_JWT_KB else TYPE_KB_SD_JWT
             when (effectiveType) {
-                TYPE_KB_SD_JWT -> require(!hasAnyCnf) {
+                TYPE_KB_SD_JWT -> require(!encoded.hasAnyCnf) {
                     "KB-SD-JWT with typ '$TYPE_KB_SD_JWT' cannot carry a 'cnf' claim"
                 }
-                in KB_SD_JWT_KB_TYPES -> require(hasAnyCnf) {
+                in KB_SD_JWT_KB_TYPES -> require(encoded.hasAnyCnf) {
                     "KB-SD-JWT with typ '$effectiveType' requires at least one 'cnf' claim"
                 }
                 else -> throw IllegalArgumentException("Unsupported KB-SD-JWT type '$effectiveType'")
@@ -958,7 +990,7 @@ class DelegatedSdJwt private constructor(
                 put("aud", audience)
                 put(bindingClaimName, bindingHash)
                 put("_sd_alg", digestAlgorithm.hashAlgorithmName)
-                put("delegate_payload", JsonArray(digestObjects))
+                put("delegate_payload", JsonArray(encoded.digestObjects))
                 for ((name, value) in extraClaims) {
                     put(name, value)
                 }
@@ -966,7 +998,7 @@ class DelegatedSdJwt private constructor(
             val compact = buildString {
                 append(kbSdJwtToken)
                 append('~')
-                for (disclosure in allDisclosures) {
+                for (disclosure in encoded.disclosures) {
                     append(disclosure)
                     append('~')
                 }
@@ -1009,21 +1041,29 @@ class DelegatedSdJwt private constructor(
             throw IllegalArgumentException("SD-JWT does not contain a key-binding key in 'cnf'")
         }
 
-        private fun resolveRootDelegationKey(rootSdJwt: SdJwt, rootPayload: JsonObject): PublicKey {
-            if ("cnf" in rootSdJwt.jwtBody) {
-                return extractCnfPublicKey(rootSdJwt.jwtBody, asIllegalArgument = false)
-            }
-            if ("delegate_payload" in rootSdJwt.jwtBody) {
-                val payloads = extractVerifiedDelegatePayloads(
+        private fun resolveRootDelegation(
+            rootSdJwt: SdJwt,
+            rootPayload: JsonObject,
+        ): Pair<PublicKey, List<JsonObject>?> {
+            val rootDelegatePayloads = if ("delegate_payload" in rootSdJwt.jwtBody) {
+                extractVerifiedDelegatePayloads(
                     sdJwt = rootSdJwt,
                     processedPayload = rootPayload,
                     enforceMultipleDisclosedRule = true,
                     asIllegalArgument = false,
                 )
-                check(payloads.size == 1 && "cnf" in payloads.single()) {
+            } else {
+                null
+            }
+            if ("cnf" in rootSdJwt.jwtBody) {
+                return extractCnfPublicKey(rootSdJwt.jwtBody, asIllegalArgument = false) to rootDelegatePayloads
+            }
+            if (rootDelegatePayloads != null) {
+                check(rootDelegatePayloads.size == 1 && "cnf" in rootDelegatePayloads.single()) {
                     "Root SD-JWT does not contain a key-binding key in 'cnf'"
                 }
-                return extractCnfPublicKey(payloads.single(), asIllegalArgument = false)
+                return extractCnfPublicKey(rootDelegatePayloads.single(), asIllegalArgument = false) to
+                    rootDelegatePayloads
             }
             throw IllegalStateException("Root SD-JWT does not contain a key-binding key in 'cnf'")
         }

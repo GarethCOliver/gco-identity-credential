@@ -1715,6 +1715,83 @@ class SdJwt private constructor(
             }
             return fromCompactSerialization(toCompactSerialization(jwt, disclosures))
         }
+
+        /**
+         * Creates a 0-hop root SD-JWT carrying a `delegate_payload` claim.
+         *
+         * Each entry in [delegatePayloads] is encoded as an RFC 9901 array-element disclosure whose
+         * digest is placed in `delegate_payload`, matching the encoding used by [DelegatedSdJwt].
+         * When a single payload carries a `cnf` key, the resulting [SdJwt] can be delegated further
+         * via [delegate] and verified via [DelegatedSdJwt.verify].
+         *
+         * @param issuerKey the key to sign the issuer-signed JWT with. If this is an
+         *   [AsymmetricKey.X509Certified], the certificate chain will be included in the `x5c`
+         *   header parameter.
+         * @param delegatePayloads one or more delegated payload entries to bind into
+         *   `delegate_payload`.
+         * @param type the type of the SD-JWT in the JWS `typ` header parameter, defaults to
+         *   `"dc+sd-jwt"`.
+         * @param digestAlgorithm the hash algorithm to use for `_sd_alg` and disclosure digests;
+         *   defaults to [Algorithm.SHA256].
+         * @param random the [Random] source used to generate disclosure salts for clear payloads.
+         * @param saltSizeNumBits salt size in bits (at least 128 and a multiple of 8).
+         * @param creationTime the time the SD-JWT was created, pass [Instant.DISTANT_PAST] to omit
+         *   the `iat` claim.
+         * @param expiresIn the validity duration for the `exp` claim, or `null` to omit it.
+         * @param additionalClaimBuilderAction optional builder to add extra claims (such as `iss`,
+         *   `vct`, or `sub`) to the JWT body.
+         * @return the resulting [SdJwt].
+         * @throws IllegalArgumentException if [delegatePayloads] is empty, [saltSizeNumBits] is
+         *   invalid, any payload or disclosure is malformed or duplicated, or
+         *   [additionalClaimBuilderAction] sets a reserved claim (`delegate_payload`, `_sd_alg`).
+         * @throws CancellationException if the coroutine is cancelled.
+         */
+        @Throws(IllegalArgumentException::class, CancellationException::class)
+        suspend fun createDelegateRoot(
+            issuerKey: AsymmetricKey,
+            delegatePayloads: List<DelegatePayload>,
+            type: String = "dc+sd-jwt",
+            digestAlgorithm: Algorithm = Algorithm.SHA256,
+            random: Random = Crypto.secureRandom,
+            saltSizeNumBits: Int = 128,
+            creationTime: Instant = Instant.DISTANT_PAST,
+            expiresIn: Duration? = null,
+            additionalClaimBuilderAction: JsonObjectBuilder.() -> Unit = {},
+        ): SdJwt {
+            val encoded = DelegatedSdJwt.encodeDelegatePayloads(
+                delegatePayloads = delegatePayloads,
+                digestAlgorithm = digestAlgorithm,
+                random = random,
+                saltSizeNumBits = saltSizeNumBits,
+            )
+            val extraClaims = buildJsonObject { additionalClaimBuilderAction() }
+            for (claimName in extraClaims.keys) {
+                require(claimName !in RESERVED_DELEGATE_ROOT_CLAIMS) {
+                    "Additional claims cannot set reserved claim '$claimName'"
+                }
+            }
+            val jwt = buildJwt(
+                type = type,
+                key = issuerKey,
+                creationTime = creationTime,
+                expiresIn = expiresIn,
+            ) {
+                put("_sd_alg", digestAlgorithm.hashAlgorithmName)
+                put("delegate_payload", JsonArray(encoded.digestObjects))
+                for ((name, value) in extraClaims) {
+                    put(name, value)
+                }
+            }
+            val compact = buildString {
+                append(jwt)
+                append('~')
+                for (disclosure in encoded.disclosures) {
+                    append(disclosure)
+                    append('~')
+                }
+            }
+            return fromCompactSerialization(compact)
+        }
     }
 }
 
@@ -1830,6 +1907,7 @@ internal val CLAIMS_THAT_CANNOT_BE_DISCLOSED = setOf(
 )
 
 private val RESERVED_SD_JWT_STRUCTURAL_KEYS = setOf("_sd", "_sd_alg", "...")
+private val RESERVED_DELEGATE_ROOT_CLAIMS = setOf("delegate_payload", "_sd_alg")
 
 private fun JsonElement.containsMatchingObject(
     depth: Int = 1,

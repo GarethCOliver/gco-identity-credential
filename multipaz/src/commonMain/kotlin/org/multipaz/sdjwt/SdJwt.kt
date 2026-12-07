@@ -169,8 +169,15 @@ class SdJwt private constructor(
     internal val issuerJwt: String
         get() = "$header.$body.$signature"
 
-    /** Returns the raw disclosure string for [digest], if present. */
-    internal fun disclosureStringForDigest(digest: String): String? = hashToDisclosureString[digest]
+    /**
+     * Returns the base64url-encoded disclosure string whose [digestAlg] digest matches [digest],
+     * or `null` if no such disclosure is present in this SD-JWT.
+     *
+     * @param digest the base64url-encoded disclosure digest (for example from an `_sd` or `...`
+     *   entry).
+     * @return the matching disclosure string, or `null` if not present.
+     */
+    fun disclosureStringForDigest(digest: String): String? = hashToDisclosureString[digest]
 
     /**
      * The disclosures in the SD-JWT.

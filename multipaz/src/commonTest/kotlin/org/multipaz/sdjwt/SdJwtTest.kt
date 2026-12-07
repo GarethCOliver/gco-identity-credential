@@ -54,6 +54,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.days
 
@@ -4632,5 +4633,32 @@ class SdJwtTest {
                 checkCreationTime = { true },
             )
         }
+    }
+
+    @Test
+    fun testDisclosureStringForDigest() = runTest {
+        val sdJwt = SdJwt.fromCompactSerialization(sdJwtRfcSection51SdJwtCompactSerialization)
+
+        assertTrue(sdJwt.disclosures.isNotEmpty())
+        for (disclosure in sdJwt.disclosures) {
+            val digest = Crypto.digest(sdJwt.digestAlg, disclosure.encodeToByteArray()).toBase64Url()
+            assertEquals(disclosure, sdJwt.disclosureStringForDigest(digest))
+        }
+
+        val firstNationalityDigest = sdJwt.jwtBody["nationalities"]!!.jsonArray[0]
+            .jsonObject["..."]!!.jsonPrimitive.content
+        assertEquals(
+            "WyJsa2x4RjVqTVlsR1RQVW92TU5JdkNBIiwgIlVTIl0",
+            sdJwt.disclosureStringForDigest(firstNationalityDigest),
+        )
+
+        assertNull(sdJwt.disclosureStringForDigest("unknown-digest"))
+        assertNull(sdJwt.disclosureStringForDigest(""))
+
+        val filtered = sdJwt.filter { path, _ -> path == JsonArray(listOf(JsonPrimitive("given_name"))) }
+        assertNull(filtered.disclosureStringForDigest(firstNationalityDigest))
+        val retainedDisclosure = filtered.disclosures.single()
+        val retainedDigest = Crypto.digest(filtered.digestAlg, retainedDisclosure.encodeToByteArray()).toBase64Url()
+        assertEquals(retainedDisclosure, filtered.disclosureStringForDigest(retainedDigest))
     }
 }

@@ -1280,6 +1280,340 @@ class DelegatedSdJwtTest {
         assertEquals(5000, verifiedAll.finalDelegatePayloads[0]["max_amount"]!!.jsonPrimitive.int)
     }
 
+    @Test
+    fun inlineNestedDisclosureMetadataInClearPayloadSupportsVerificationAndRedaction() = runTest {
+        val actors = createActors()
+        val agentJwk = actors.agentKey.publicKey.toJwk()
+        val mandate = buildJsonObject {
+            put("vct", "mandate.checkout.open.1")
+            putJsonObject("cnf") { put("jwk", agentJwk) }
+            putJsonObject("details") {
+                put("_sd", DisclosureMetadata(claimNames = listOf("internal_ref")).toJsonObject())
+                put("category", "books")
+                put("internal_ref", "ref-secret-42")
+            }
+            putJsonArray("constraints") {
+                add(buildJsonObject {
+                    put("type", "checkout.allowed_merchants")
+                    put(
+                        "_sd",
+                        DisclosureMetadata(
+                            arrayDisclosures = listOfArrayDisclosures("allowed")
+                        ).toJsonObject(),
+                    )
+                    putJsonArray("allowed") {
+                        add(buildJsonObject {
+                            put("id", "m1")
+                            put("name", "Selected Shop")
+                        })
+                        add(buildJsonObject {
+                            put("id", "m2")
+                            put("name", "Hidden Shop")
+                        })
+                    }
+                })
+            }
+        }
+
+        // Top-level disclosureMetadata is null; nested inline `_sd` metadata objects must still be processed.
+        val delegated = actors.rootCredential.delegate(
+            signingKey = AsymmetricKey.anonymous(actors.holderKey, Algorithm.ES256),
+            nonce = "n-inline-nested",
+            audience = "aud-inline-nested",
+            delegatePayloads = listOf(DelegatePayload.fromJsonObject(content = mandate)),
+            creationTime = actors.now - 2.seconds,
+            random = Random(7),
+        )
+
+        val hopDisclosures = decodedDisclosures(delegated.delegations[0].disclosures)
+        assertEquals(4, hopDisclosures.size) // mandate + details.internal_ref + 2 allowed merchants
+        val rawMandate = hopDisclosures[0][1].jsonObject
+        assertTrue(rawMandate.containsKey("cnf"))
+        assertTrue(rawMandate["details"]!!.jsonObject["_sd"] is JsonArray)
+        assertFalse(rawMandate["details"]!!.jsonObject.containsKey("internal_ref"))
+        val rawAllowed = rawMandate["constraints"]!!.jsonArray[0].jsonObject["allowed"]!!.jsonArray
+        assertTrue(rawAllowed.all { "..." in it.jsonObject })
+
+        // Full presentation verifies cleanly and resolves all nested claims.
+        val verifiedFull = DelegatedSdJwt.fromCompactSerialization(delegated.compactSerialization).verify(
+            issuerKey = actors.issuer.privateKey.publicKey,
+            checkNonce = { it == "n-inline-nested" },
+            checkAudience = { it == "aud-inline-nested" },
+            checkCreationTime = { it == actors.now - 2.seconds },
+            allowOpenDelegation = true,
+        )
+        val fullPayload = verifiedFull.finalDelegatePayloads.single()
+        assertEquals(
+            "ref-secret-42",
+            fullPayload["details"]!!.jsonObject["internal_ref"]!!.jsonPrimitive.content,
+        )
+        assertEquals(
+            2,
+            fullPayload["constraints"]!!.jsonArray[0].jsonObject["allowed"]!!.jsonArray.size,
+        )
+
+        // Selective redaction via filterDelegation keeps only allowed[0] and omits allowed[1] & internal_ref.
+        val filtered = delegated.filterDelegation(
+            listOf(
+                buildJsonArray {
+                    add("delegate_payload")
+                    add(0)
+                    add("constraints")
+                    add(0)
+                    add("allowed")
+                    add(0)
+                }
+            )
+        )
+        assertEquals(2, filtered.delegations[0].disclosures.size) // mandate + allowed[0]
+
+        val presented = filtered.present(
+            signingKey = AsymmetricKey.anonymous(actors.agentKey, Algorithm.ES256),
+            nonce = "kb-inline-nested",
+            audience = "https://m1.example.org",
+            creationTime = actors.now,
+        )
+        val verifiedFiltered = DelegatedSdJwt.fromCompactSerialization(presented.compactSerialization).verify(
+            issuerKey = actors.issuer.privateKey.publicKey,
+            checkNonce = { it == "kb-inline-nested" },
+            checkAudience = { it == "https://m1.example.org" },
+            checkCreationTime = { it == actors.now },
+        )
+        val filteredPayload = verifiedFiltered.finalDelegatePayloads.single()
+        val filteredDetails = filteredPayload["details"]!!.jsonObject
+        assertEquals("books", filteredDetails["category"]!!.jsonPrimitive.content)
+        assertFalse(filteredDetails.containsKey("internal_ref"))
+        val filteredAllowed = filteredPayload["constraints"]!!.jsonArray[0].jsonObject["allowed"]!!.jsonArray
+        assertEquals(1, filteredAllowed.size)
+        assertEquals("m1", filteredAllowed[0].jsonObject["id"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun inlineTopLevelDisclosureMetadataInClearPayloadKeepsCnfClearAndRejectsCnfDisclosure() = runTest {
+        val actors = createActors()
+        val agentJwk = actors.agentKey.publicKey.toJwk()
+
+        // 1. Targeted top-level inline `_sd` metadata keeps `cnf` in the clear and allows redaction.
+        val targetedMandate = buildJsonObject {
+            put("vct", "mandate.checkout.open.1")
+            putJsonObject("cnf") { put("jwk", agentJwk) }
+            put("max_amount", 5000)
+            put("_sd", DisclosureMetadata(claimNames = listOf("max_amount")).toJsonObject())
+        }
+        val delegatedTargeted = actors.rootCredential.delegate(
+            signingKey = AsymmetricKey.anonymous(actors.holderKey, Algorithm.ES256),
+            nonce = "n-top-targeted",
+            audience = "aud-top-targeted",
+            delegatePayloads = listOf(DelegatePayload.fromJsonObject(content = targetedMandate)),
+            creationTime = actors.now - 2.seconds,
+            random = Random(8),
+        )
+        val targetedDisclosures = decodedDisclosures(delegatedTargeted.delegations[0].disclosures)
+        assertEquals(2, targetedDisclosures.size) // mandate + max_amount
+        assertTrue(targetedDisclosures[0][1].jsonObject.containsKey("cnf"))
+        assertTrue(targetedDisclosures[0][1].jsonObject["_sd"] is JsonArray)
+
+        val redactedTargeted = delegatedTargeted.filterDelegation(
+            listOf(
+                buildJsonArray {
+                    add("delegate_payload")
+                    add(0)
+                    add("vct")
+                }
+            )
+        ).present(
+            signingKey = AsymmetricKey.anonymous(actors.agentKey, Algorithm.ES256),
+            nonce = "kb-top-targeted",
+            audience = "aud-top-targeted",
+            creationTime = actors.now,
+        )
+        val verifiedTargeted = DelegatedSdJwt.fromCompactSerialization(redactedTargeted.compactSerialization)
+            .verify(
+                issuerKey = actors.issuer.privateKey.publicKey,
+                checkNonce = { it == "kb-top-targeted" },
+                checkAudience = { it == "aud-top-targeted" },
+                checkCreationTime = { it == actors.now },
+            )
+        assertFalse(verifiedTargeted.finalDelegatePayloads.single().containsKey("max_amount"))
+
+        // 2. Top-level inline `DisclosureMetadata.All` keeps `cnf` in the clear while disclosing all other claims.
+        val allMandate = buildJsonObject {
+            put("vct", "mandate.checkout.open.1")
+            putJsonObject("cnf") { put("jwk", agentJwk) }
+            put("max_amount", 5000)
+            put("_sd", DisclosureMetadata.All.toJsonObject())
+        }
+        val delegatedAll = actors.rootCredential.delegate(
+            signingKey = AsymmetricKey.anonymous(actors.holderKey, Algorithm.ES256),
+            nonce = "n-top-all",
+            audience = "aud-top-all",
+            delegatePayloads = listOf(DelegatePayload.fromJsonObject(content = allMandate)),
+            creationTime = actors.now - 2.seconds,
+            random = Random(9),
+        )
+        val allDisclosures = decodedDisclosures(delegatedAll.delegations[0].disclosures)
+        assertTrue(allDisclosures[0][1].jsonObject.containsKey("cnf"))
+        assertFalse(allDisclosures.any { it.size == 3 && it[1].jsonPrimitive.content == "cnf" })
+
+        val presentedAll = DelegatedSdJwt.fromCompactSerialization(delegatedAll.compactSerialization).present(
+            signingKey = AsymmetricKey.anonymous(actors.agentKey, Algorithm.ES256),
+            nonce = "kb-top-all",
+            audience = "aud-top-all",
+            creationTime = actors.now,
+        )
+        val verifiedAll = presentedAll.verify(
+            issuerKey = actors.issuer.privateKey.publicKey,
+            checkNonce = { it == "kb-top-all" },
+            checkAudience = { it == "aud-top-all" },
+            checkCreationTime = { it == actors.now },
+        )
+        assertEquals(5000, verifiedAll.finalDelegatePayloads.single()["max_amount"]!!.jsonPrimitive.int)
+
+        // 3. Explicit top-level inline `_sd` naming `cnf` is rejected.
+        val cnfDisclosedMandate = buildJsonObject {
+            put("vct", "mandate.checkout.open.1")
+            putJsonObject("cnf") { put("jwk", agentJwk) }
+            put("_sd", DisclosureMetadata(claimNames = listOf("cnf")).toJsonObject())
+        }
+        assertFailsWithMessage<IllegalArgumentException>("Claim 'cnf' cannot be selectively disclosed") {
+            actors.rootCredential.delegate(
+                signingKey = AsymmetricKey.anonymous(actors.holderKey, Algorithm.ES256),
+                nonce = "n-cnf-reject",
+                audience = "aud-cnf-reject",
+                delegatePayloads = listOf(DelegatePayload.fromJsonObject(content = cnfDisclosedMandate)),
+                creationTime = actors.now,
+            )
+        }
+
+        // 4. Inline `_sd` nested inside `cnf` is rejected.
+        val nestedSdInCnfMandate = buildJsonObject {
+            put("vct", "mandate.checkout.open.1")
+            putJsonObject("cnf") {
+                put("jwk", agentJwk)
+                put("_sd", DisclosureMetadata(claimNames = listOf("jwk")).toJsonObject())
+            }
+        }
+        assertFailsWithMessage<IllegalArgumentException>("Claim 'cnf' cannot contain '_sd' disclosure metadata") {
+            actors.rootCredential.delegate(
+                signingKey = AsymmetricKey.anonymous(actors.holderKey, Algorithm.ES256),
+                nonce = "n-cnf-nested-reject",
+                audience = "aud-cnf-nested-reject",
+                delegatePayloads = listOf(DelegatePayload.fromJsonObject(content = nestedSdInCnfMandate)),
+                creationTime = actors.now,
+            )
+        }
+
+        // 5. Supplying both explicit disclosureMetadata and top-level inline `_sd` is still rejected.
+        assertFailsWithMessage<IllegalArgumentException>(
+            "Cannot include '_sd' claim when supplying explicit DisclosureMetadata"
+        ) {
+            actors.rootCredential.delegate(
+                signingKey = AsymmetricKey.anonymous(actors.holderKey, Algorithm.ES256),
+                nonce = "n-both-reject",
+                audience = "aud-both-reject",
+                delegatePayloads = listOf(
+                    DelegatePayload.fromJsonObject(
+                        content = targetedMandate,
+                        disclosureMetadata = DisclosureMetadata.All,
+                    )
+                ),
+                creationTime = actors.now,
+            )
+        }
+    }
+
+    @Test
+    fun clearDelegatePayloadWithPreEncodedDisclosuresAndSdArraysLeftIntact() = runTest {
+        val actors = createActors()
+
+        // 1. Pre-encoded disclosures paired with real `_sd` digest arrays (top-level and nested) and `...` elements.
+        val payeeDisc = objectDisclosure(
+            name = "payee",
+            value = buildJsonObject { put("name", "Payee Co") },
+            salt = "salt-clear-payee-1234",
+        )
+        val noteDisc = objectDisclosure(
+            name = "note",
+            value = buildJsonObject { put("text", "Pre-hashed nested claim") },
+            salt = "salt-clear-note-12345",
+        )
+        val merchantDisc = arrayDisclosure(
+            obj = buildJsonObject { put("id", "m1") },
+            salt = "salt-clear-m1-1234567",
+        )
+        val payeeDigest = digestOf(payeeDisc)
+        val noteDigest = digestOf(noteDisc)
+        val merchantDigest = digestOf(merchantDisc)
+
+        val preHashedMandate = buildJsonObject {
+            put("vct", "mandate.checkout.1")
+            putJsonArray("_sd") { add(payeeDigest) }
+            putJsonObject("details") {
+                putJsonArray("_sd") { add(noteDigest) }
+            }
+            putJsonArray("allowed_merchants") {
+                add(buildJsonObject { put("...", merchantDigest) })
+            }
+        }
+        val delegatedPreHashed = actors.rootCredential.delegate(
+            signingKey = AsymmetricKey.anonymous(actors.holderKey, Algorithm.ES256),
+            nonce = "n-prehashed",
+            audience = "aud-prehashed",
+            delegatePayloads = listOf(
+                DelegatePayload.fromJsonObject(
+                    content = preHashedMandate,
+                    disclosures = listOf(payeeDisc, noteDisc, merchantDisc),
+                )
+            ),
+            creationTime = actors.now,
+            random = Random(10),
+        )
+
+        val verifiedPreHashed = DelegatedSdJwt.fromCompactSerialization(delegatedPreHashed.compactSerialization)
+            .verify(
+                issuerKey = actors.issuer.privateKey.publicKey,
+                checkNonce = { it == "n-prehashed" },
+                checkAudience = { it == "aud-prehashed" },
+                checkCreationTime = { it == actors.now },
+            )
+        val resolvedPreHashed = verifiedPreHashed.finalDelegatePayloads.single()
+        assertEquals(
+            "Payee Co",
+            resolvedPreHashed["payee"]!!.jsonObject["name"]!!.jsonPrimitive.content,
+        )
+        assertEquals(
+            "Pre-hashed nested claim",
+            resolvedPreHashed["details"]!!.jsonObject["note"]!!.jsonObject["text"]!!.jsonPrimitive.content,
+        )
+        assertEquals(
+            "m1",
+            resolvedPreHashed["allowed_merchants"]!!.jsonArray[0].jsonObject["id"]!!.jsonPrimitive.content,
+        )
+
+        // 2. Clear payload with empty disclosures and a decoy `_sd` array is preserved untouched.
+        val decoyMandate = buildJsonObject {
+            put("vct", "mandate.payment.1")
+            putJsonArray("_sd") { add("decoy-digest-placeholder") }
+        }
+        val delegatedDecoy = actors.rootCredential.delegate(
+            signingKey = AsymmetricKey.anonymous(actors.holderKey, Algorithm.ES256),
+            nonce = "n-decoy",
+            audience = "aud-decoy",
+            delegatePayloads = listOf(DelegatePayload.fromJsonObject(content = decoyMandate)),
+            creationTime = actors.now,
+            random = Random(11),
+        )
+        val decoyRaw = decodedDisclosures(delegatedDecoy.delegations[0].disclosures).single()[1].jsonObject
+        assertEquals(decoyMandate, decoyRaw)
+        val verifiedDecoy = DelegatedSdJwt.fromCompactSerialization(delegatedDecoy.compactSerialization).verify(
+            issuerKey = actors.issuer.privateKey.publicKey,
+            checkNonce = { it == "n-decoy" },
+            checkAudience = { it == "aud-decoy" },
+            checkCreationTime = { it == actors.now },
+        )
+        assertEquals("mandate.payment.1", verifiedDecoy.finalDelegatePayloads.single()["vct"]!!.jsonPrimitive.content)
+    }
+
     /**
      * **ELI5 — Permanent ink (`sd_hash`) vs. removable sticky notes (`issuer_jwt_hash`):**
      *

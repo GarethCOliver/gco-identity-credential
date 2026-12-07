@@ -44,8 +44,9 @@ sealed class DelegatePayload {
      * A delegated payload supplied in the clear as a [JsonObject].
      *
      * When creating a delegation hop, [DelegatedSdJwt] wraps the payload object into a fresh
-     * RFC 9901 array-element disclosure `[salt, content]` (applying [disclosureMetadata] first when
-     * provided) and emits its digest in `delegate_payload`.
+     * RFC 9901 array-element disclosure `[salt, content]` (applying [disclosureMetadata] and any
+     * inline `_sd` [DisclosureMetadata] objects inside [content] when [disclosures] is empty) and
+     * emits its digest in `delegate_payload`.
      *
      * @property content the JSON object representing the delegated payload.
      * @property disclosureMetadata optional metadata specifying which claims or array elements
@@ -837,7 +838,10 @@ class DelegatedSdJwt private constructor(
                             "Delegate payload must not contain '_sd_alg'"
                         }
                         val generatedDisclosures = mutableListOf<JsonArray>()
-                        val preparedContent = if (payload.disclosureMetadata != null) {
+                        val preparedContent = if (
+                            payload.disclosureMetadata != null ||
+                            (payload.disclosures.isEmpty() && payload.content.containsInlineDisclosureMetadata())
+                        ) {
                             SdJwt.applyDisclosureMetadata(
                                 claims = payload.content,
                                 disclosureMetadata = payload.disclosureMetadata,

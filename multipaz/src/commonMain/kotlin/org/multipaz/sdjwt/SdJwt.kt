@@ -1314,17 +1314,26 @@ class SdJwt private constructor(
 
         internal suspend fun applyDisclosureMetadata(
             claims: JsonObject,
-            disclosureMetadata: DisclosureMetadata,
+            disclosureMetadata: DisclosureMetadata?,
             digestAlgorithm: Algorithm,
             random: Random,
             saltSizeNumBits: Int,
             disclosures: MutableList<JsonArray>,
         ): JsonObject {
-            require("_sd" !in claims) {
-                "Cannot include '_sd' claim when supplying explicit DisclosureMetadata"
+            if (disclosureMetadata != null) {
+                require("_sd" !in claims) {
+                    "Cannot include '_sd' claim when supplying explicit DisclosureMetadata"
+                }
             }
-            require("cnf" !in disclosureMetadata.claimNames) {
-                "Claim 'cnf' cannot be selectively disclosed"
+            val topLevelMetadata = disclosureMetadata
+                ?: (claims["_sd"] as? JsonObject)?.toDisclosureMetadata()
+            if (topLevelMetadata != null) {
+                require(
+                    "cnf" !in topLevelMetadata.claimNames &&
+                        topLevelMetadata.arrayDisclosures.none { it.claimName == "cnf" }
+                ) {
+                    "Claim 'cnf' cannot be selectively disclosed"
+                }
             }
             return buildJsonObject {
                 mergeAndDiscloseJsonObject(
@@ -1333,7 +1342,7 @@ class SdJwt private constructor(
                     digestAlgorithm = digestAlgorithm,
                     random = random,
                     saltSizeNumBits = saltSizeNumBits,
-                    explicitMetadata = disclosureMetadata,
+                    explicitMetadata = topLevelMetadata,
                     keepCnfClear = true,
                 )
             }
@@ -1481,6 +1490,9 @@ class SdJwt private constructor(
                 if (claim.key == "_sd") continue
 
                 if (keepCnfClear && claim.key == "cnf") {
+                    require(!claim.value.containsJsonKey("_sd")) {
+                        "Claim 'cnf' cannot contain '_sd' disclosure metadata"
+                    }
                     put(claim.key, claim.value)
                     continue
                 }
@@ -1852,6 +1864,9 @@ private fun JsonElement.containsJsonKey(key: String, depth: Int = 1): Boolean =
 
 private fun JsonElement.containsSelectiveDisclosure(depth: Int = 1): Boolean =
     containsMatchingObject(depth) { "_sd" in it || (it.size == 1 && "..." in it) }
+
+internal fun JsonElement.containsInlineDisclosureMetadata(depth: Int = 1): Boolean =
+    containsMatchingObject(depth) { it["_sd"] is JsonObject }
 
 private fun sdJwtPathComponentMatches(target: JsonElement, pattern: JsonElement): Boolean {
     if (pattern is JsonNull) {

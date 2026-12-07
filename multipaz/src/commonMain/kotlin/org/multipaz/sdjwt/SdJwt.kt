@@ -185,14 +185,30 @@ class SdJwt private constructor(
     /**
      * Verifies a SD-JWT according to Section 7.1 of the SD-JWT specification.
      *
+     * Temporal validity (`nbf` and `exp`) is delegated to [checkValidity] so callers control clock
+     * and leeway policy; by default [checkValidity] accepts any validity window.
+     *
      * @param issuerKey the issuer's key to use for verification.
+     * @param checkValidity optional predicate checking the `nbf` (`validFrom`) and `exp`
+     *   (`validUntil`) claims from the verified payload, each `null` when absent. Defaults to
+     *   accepting any validity window.
      * @return the processed SD-JWT payload.
-     * @throws IllegalArgumentException if the SD-JWT structure, critical header parameters, or disclosures are
-     *   invalid, or if the maximum nesting depth or traversal limit is exceeded.
+     * @throws IllegalArgumentException if the SD-JWT structure, critical header parameters, or
+     *   disclosures are invalid, or if the maximum nesting depth or traversal limit is exceeded.
+     * @throws IllegalStateException if `nbf` or `exp` is present but not a valid numeric date, or
+     *   if [checkValidity] returns `false`.
      * @throws SignatureVerificationException if the issuer signature failed to validate.
+     * @throws CancellationException if the coroutine is cancelled.
      */
+    @Throws(
+        SignatureVerificationException::class,
+        IllegalStateException::class,
+        IllegalArgumentException::class,
+        CancellationException::class,
+    )
     suspend fun verify(
         issuerKey: PublicKey,
+        checkValidity: (validFrom: Instant?, validUntil: Instant?) -> Boolean = { _, _ -> true },
     ): JsonObject {
         // TODO: make sure we perform all checks in Section 7.1
         try {
@@ -201,7 +217,13 @@ class SdJwt private constructor(
             if (e is CancellationException) throw e
             throw SignatureVerificationException("Error validating issuer signature", e)
         }
-        return resolveProcessedClaims()
+        val processedPayload = resolveProcessedClaims()
+        val validFrom = processedPayload["nbf"]?.toNumericDateInstant("nbf")
+        val validUntil = processedPayload["exp"]?.toNumericDateInstant("exp")
+        check(checkValidity(validFrom, validUntil)) {
+            "Failed verification of SD-JWT temporal validity (nbf=$validFrom, exp=$validUntil)"
+        }
+        return processedPayload
     }
 
     /**

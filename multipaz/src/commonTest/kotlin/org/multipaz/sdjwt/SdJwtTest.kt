@@ -54,8 +54,10 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.days
+import kotlin.time.Duration.Companion.seconds
 
 class SdJwtTest {
     companion object {
@@ -4631,6 +4633,106 @@ class SdJwtTest {
                 checkAudience = { it == "https://verifier.example" },
                 checkCreationTime = { true },
             )
+        }
+    }
+
+    @Test
+    fun testVerifyCheckValidityCallback() = runTest {
+        val now = Instant.fromEpochSeconds(1_750_000_000L)
+        val issuerPrivKey = Crypto.createEcPrivateKey(EcCurve.P256)
+        val issuerKey = AsymmetricKey.anonymous(issuerPrivKey, Algorithm.ES256)
+        val issuerPubKey = issuerPrivKey.publicKey
+
+        suspend fun makeSdJwt(extraNonSdClaims: JsonObject = buildJsonObject {}): SdJwt =
+            SdJwt.create(
+                issuerKey = issuerKey,
+                kbKey = null,
+                claims = buildJsonObject { put("given_name", "Alice") },
+                nonSdClaims = buildJsonObject {
+                    put("iss", "https://issuer.example.com")
+                    for ((k, v) in extraNonSdClaims) {
+                        put(k, v)
+                    }
+                },
+                creationTime = now - 10.seconds,
+                random = Random(42),
+            )
+
+        val validAtNow: (Instant?, Instant?) -> Boolean = { validFrom, validUntil ->
+            (validFrom == null || now >= validFrom) && (validUntil == null || now < validUntil)
+        }
+        val requireExpValidAtNow: (Instant?, Instant?) -> Boolean = { validFrom, validUntil ->
+            validUntil != null && validAtNow(validFrom, validUntil)
+        }
+
+        // 1. Valid nbf/exp window passes and delivers parsed Instant values
+        val nbf = now - 60.seconds
+        val exp = now + 3600.seconds
+        val validSdJwt = makeSdJwt(buildJsonObject {
+            put("nbf", nbf.epochSeconds)
+            put("exp", exp.epochSeconds)
+        })
+        var observedNbf: Instant? = null
+        var observedExp: Instant? = null
+        val verifiedPayload = validSdJwt.verify(issuerPubKey) { validFrom, validUntil ->
+            observedNbf = validFrom
+            observedExp = validUntil
+            requireExpValidAtNow(validFrom, validUntil)
+        }
+        assertEquals(nbf, observedNbf)
+        assertEquals(exp, observedExp)
+        assertEquals("Alice", verifiedPayload["given_name"]?.jsonPrimitive?.content)
+
+        // 2. Expired exp passes with default callback and fails when enforced
+        val expiredSdJwt = makeSdJwt(buildJsonObject {
+            put("nbf", (now - 120.seconds).epochSeconds)
+            put("exp", (now - 1.seconds).epochSeconds)
+        })
+        assertEquals("Alice", expiredSdJwt.verify(issuerPubKey)["given_name"]?.jsonPrimitive?.content)
+        assertFailsWith<IllegalStateException> {
+            expiredSdJwt.verify(issuerPubKey, checkValidity = validAtNow)
+        }
+
+        // 3. Future nbf passes with default callback and fails when enforced
+        val futureNbfSdJwt = makeSdJwt(buildJsonObject {
+            put("nbf", (now + 60.seconds).epochSeconds)
+            put("exp", (now + 3600.seconds).epochSeconds)
+        })
+        assertEquals("Alice", futureNbfSdJwt.verify(issuerPubKey)["given_name"]?.jsonPrimitive?.content)
+        assertFailsWith<IllegalStateException> {
+            futureNbfSdJwt.verify(issuerPubKey, checkValidity = validAtNow)
+        }
+
+        // 4. Floating-point NumericDate values are parsed and enforced
+        val expiredFloatSdJwt = makeSdJwt(buildJsonObject {
+            put("exp", (now.epochSeconds - 0.5))
+        })
+        assertFailsWith<IllegalStateException> {
+            expiredFloatSdJwt.verify(issuerPubKey, checkValidity = validAtNow)
+        }
+
+        // 5. Missing nbf/exp delivers (null, null): passes default/lenient check, fails strict check
+        val unboundedSdJwt = makeSdJwt()
+        var unboundedCalled = false
+        unboundedSdJwt.verify(issuerPubKey) { validFrom, validUntil ->
+            unboundedCalled = true
+            assertNull(validFrom)
+            assertNull(validUntil)
+            validAtNow(validFrom, validUntil)
+        }
+        assertTrue(unboundedCalled)
+        assertFailsWith<IllegalStateException> {
+            unboundedSdJwt.verify(issuerPubKey, checkValidity = requireExpValidAtNow)
+        }
+
+        // 6. Malformed nbf/exp claims fail closed
+        val badExpSdJwt = makeSdJwt(buildJsonObject { put("exp", "not-a-number") })
+        assertFailsWith<IllegalStateException> {
+            badExpSdJwt.verify(issuerPubKey)
+        }
+        val nullNbfSdJwt = makeSdJwt(buildJsonObject { put("nbf", JsonNull) })
+        assertFailsWith<IllegalStateException> {
+            nullNbfSdJwt.verify(issuerPubKey)
         }
     }
 }

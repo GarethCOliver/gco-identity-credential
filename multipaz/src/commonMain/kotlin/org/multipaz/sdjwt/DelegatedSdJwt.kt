@@ -520,11 +520,15 @@ class DelegatedSdJwt private constructor(
      *   response) is accepted; defaults to `false`.
      * @param allowMultipleDelegatePayloads whether the final `dSD-JWT` hop (without a trailing
      *   `KB-JWT`) may carry multiple disclosed items in `delegate_payload`; defaults to `false`.
+     * @param checkValidity optional predicate checking `nbf` (`validFrom`) and `exp` (`validUntil`)
+     *   claims across [rootSdJwt] (and any `delegate_payload` entries it carries), each
+     *   `KB-SD-JWT` hop (outer body and/or `delegate_payload` entries), and [keyBinding] when it
+     *   explicitly carries `nbf` or `exp`. Defaults to accepting any validity window.
      * @return a [VerifiedDelegatedSdJwt] containing the verified root payload, per-hop delegation
      *   results, and optional final `KB-JWT` body.
      * @throws SignatureVerificationException if any signature in the chain fails validation.
      * @throws IllegalStateException if chain binding, `typ`, `cnf`, cardinality, `nonce`, `aud`,
-     *   `iat`, or transaction data checks fail.
+     *   `iat`, temporal validity (`nbf`/`exp`), or transaction data checks fail.
      * @throws IllegalArgumentException if any SD-JWT or disclosure structure in the chain is
      *   malformed.
      * @throws CancellationException if the coroutine is cancelled.
@@ -543,9 +547,23 @@ class DelegatedSdJwt private constructor(
         transactionData: List<TransactionData<*>> = emptyList(),
         allowOpenDelegation: Boolean = false,
         allowMultipleDelegatePayloads: Boolean = false,
+        checkValidity: (validFrom: Instant?, validUntil: Instant?) -> Boolean = { _, _ -> true },
     ): VerifiedDelegatedSdJwt {
-        val rootPayload = rootSdJwt.verify(issuerKey)
+        val rootPayload = rootSdJwt.verify(issuerKey, checkValidity = checkValidity)
         var currentKey = resolveRootDelegationKey(rootSdJwt, rootPayload)
+        val rootDelegatePayloads = rootPayload["delegate_payload"] as? JsonArray
+        if (rootDelegatePayloads != null) {
+            for ((index, elem) in rootDelegatePayloads.withIndex()) {
+                val payloadObj = elem as? JsonObject ?: continue
+                if ("nbf" in payloadObj || "exp" in payloadObj) {
+                    verifyObjectValidity(
+                        obj = payloadObj,
+                        label = "root SD-JWT delegate_payload[$index]",
+                        checkValidity = checkValidity,
+                    )
+                }
+            }
+        }
 
         val verifiedDelegations = mutableListOf<VerifiedDelegation>()
         for (i in delegations.indices) {
@@ -606,6 +624,13 @@ class DelegatedSdJwt private constructor(
                 }
             }
 
+            verifyHopValidity(
+                hopBody = hop.jwtBody,
+                delegatePayloads = delegatePayloads,
+                hopIndex = i,
+                checkValidity = checkValidity,
+            )
+
             if (isLastHop && keyBinding == null) {
                 val nonce = (hop.jwtBody["nonce"] as? JsonPrimitive)?.takeIf { it.isString }?.content
                     ?: throw IllegalStateException("Missing or invalid 'nonce' claim in terminal KB-SD-JWT")
@@ -646,6 +671,13 @@ class DelegatedSdJwt private constructor(
                 transactionData = transactionData,
                 transactionContext = SdJwtTransactionContext.DELEGATED_KB,
             )
+            if ("nbf" in keyBinding.jwtBody || "exp" in keyBinding.jwtBody) {
+                verifyObjectValidity(
+                    obj = keyBinding.jwtBody,
+                    label = "terminal KB-JWT",
+                    checkValidity = checkValidity,
+                )
+            }
         }
 
         val verified = VerifiedDelegatedSdJwt(
@@ -1194,6 +1226,51 @@ class DelegatedSdJwt private constructor(
                 ).toBase64Url()
                 check(actual == expected) {
                     "Chain 'issuer_jwt_hash' mismatch at KB-SD-JWT hop $hopIndex"
+                }
+            }
+        }
+
+        private fun verifyObjectValidity(
+            obj: JsonObject,
+            label: String,
+            checkValidity: (validFrom: Instant?, validUntil: Instant?) -> Boolean,
+        ) {
+            val validFrom = obj["nbf"]?.toNumericDateInstant("nbf")
+            val validUntil = obj["exp"]?.toNumericDateInstant("exp")
+            check(checkValidity(validFrom, validUntil)) {
+                "Failed validity verification for $label (nbf=$validFrom, exp=$validUntil)"
+            }
+        }
+
+        private fun verifyHopValidity(
+            hopBody: JsonObject,
+            delegatePayloads: List<JsonObject>,
+            hopIndex: Int,
+            checkValidity: (validFrom: Instant?, validUntil: Instant?) -> Boolean,
+        ) {
+            val outerValidFrom = hopBody["nbf"]?.toNumericDateInstant("nbf")
+            val outerValidUntil = hopBody["exp"]?.toNumericDateInstant("exp")
+            val outerHasValidity = outerValidFrom != null || outerValidUntil != null
+            if (outerHasValidity) {
+                check(checkValidity(outerValidFrom, outerValidUntil)) {
+                    "Failed validity verification for KB-SD-JWT hop $hopIndex " +
+                        "(nbf=$outerValidFrom, exp=$outerValidUntil)"
+                }
+            }
+            for ((payloadIndex, payload) in delegatePayloads.withIndex()) {
+                val payloadValidFrom = payload["nbf"]?.toNumericDateInstant("nbf")
+                val payloadValidUntil = payload["exp"]?.toNumericDateInstant("exp")
+                if (payloadValidFrom != null || payloadValidUntil != null) {
+                    check(checkValidity(payloadValidFrom, payloadValidUntil)) {
+                        "Failed validity verification for KB-SD-JWT hop $hopIndex " +
+                            "delegate_payload[$payloadIndex] " +
+                            "(nbf=$payloadValidFrom, exp=$payloadValidUntil)"
+                    }
+                } else if (!outerHasValidity) {
+                    check(checkValidity(null, null)) {
+                        "Failed validity verification for KB-SD-JWT hop $hopIndex " +
+                            "delegate_payload[$payloadIndex] (nbf=null, exp=null)"
+                    }
                 }
             }
         }

@@ -3183,4 +3183,394 @@ class DelegatedSdJwtTest {
             )
         }
     }
+
+    @Test
+    fun verifyCheckValidityAcrossRootHopsDelegatePayloadAndKbJwt() = runTest {
+        val actors = createActors()
+        val now = actors.now
+        val holderSigner = AsymmetricKey.anonymous(actors.holderKey, Algorithm.ES256)
+        val agentSigner = AsymmetricKey.anonymous(actors.agentKey, Algorithm.ES256)
+        val agentJwk = actors.agentKey.publicKey.toJwk()
+
+        val validAtNow: (Instant?, Instant?) -> Boolean = { validFrom, validUntil ->
+            (validFrom == null || now >= validFrom) && (validUntil == null || now < validUntil)
+        }
+        val requireExpValidAtNow: (Instant?, Instant?) -> Boolean = { validFrom, validUntil ->
+            validUntil != null && validAtNow(validFrom, validUntil)
+        }
+
+        suspend fun issueRoot(extraClaims: JsonObject = buildJsonObject {}): SdJwt =
+            SdJwt.create(
+                issuerKey = actors.issuer.asymmetricKey,
+                kbKey = actors.holderKey.publicKey,
+                claims = buildJsonObject { put("given_name", "Erika") },
+                nonSdClaims = buildJsonObject {
+                    put("iss", "https://issuer.example.com")
+                    put("vct", "com.example.credential")
+                    for ((k, v) in extraClaims) {
+                        put(k, v)
+                    }
+                },
+                creationTime = now - 10.seconds,
+                random = Random(100),
+            )
+
+        val validRoot = issueRoot(buildJsonObject {
+            put("nbf", (now - 60.seconds).epochSeconds)
+            put("exp", (now + 1.days).epochSeconds)
+        })
+
+        // 1. Default callback passes through even when root and delegate_payload are expired
+        val expiredRoot = issueRoot(buildJsonObject {
+            put("exp", (now - 10.seconds).epochSeconds)
+        })
+        val expiredMandate = buildJsonObject {
+            put("vct", "mandate.checkout.1")
+            put("exp", (now - 5.seconds).epochSeconds)
+        }
+        val allExpired = expiredRoot.delegate(
+            signingKey = holderSigner,
+            nonce = "n-def",
+            audience = "https://merchant.example.org",
+            delegatePayloads = listOf(DelegatePayload.fromJsonObject(expiredMandate)),
+            creationTime = now,
+        )
+        allExpired.verify(
+            issuerKey = actors.issuer.privateKey.publicKey,
+            checkNonce = { it == "n-def" },
+            checkAudience = { it == "https://merchant.example.org" },
+            checkCreationTime = { it == now },
+        )
+
+        // 2. Root expired exp and future nbf are rejected when checkValidity is enforced
+        val expiredRootValidHop = expiredRoot.delegate(
+            signingKey = holderSigner,
+            nonce = "n-rexp",
+            audience = "https://merchant.example.org",
+            delegatePayloads = listOf(
+                DelegatePayload.fromJsonObject(buildJsonObject {
+                    put("vct", "mandate.checkout.1")
+                    put("exp", (now + 1.days).epochSeconds)
+                })
+            ),
+            creationTime = now,
+        )
+        assertFailsWith<IllegalStateException> {
+            expiredRootValidHop.verify(
+                issuerKey = actors.issuer.privateKey.publicKey,
+                checkNonce = { it == "n-rexp" },
+                checkAudience = { it == "https://merchant.example.org" },
+                checkCreationTime = { it == now },
+                checkValidity = validAtNow,
+            )
+        }
+
+        val futureRoot = issueRoot(buildJsonObject {
+            put("nbf", (now + 60.seconds).epochSeconds)
+            put("exp", (now + 1.days).epochSeconds)
+        })
+        val futureRootHop = futureRoot.delegate(
+            signingKey = holderSigner,
+            nonce = "n-rnbf",
+            audience = "https://merchant.example.org",
+            delegatePayloads = listOf(DelegatePayload.fromJsonObject(closedCheckoutMandate())),
+            creationTime = now,
+        )
+        assertFailsWith<IllegalStateException> {
+            futureRootHop.verify(
+                issuerKey = actors.issuer.privateKey.publicKey,
+                checkNonce = { it == "n-rnbf" },
+                checkAudience = { it == "https://merchant.example.org" },
+                checkCreationTime = { it == now },
+                checkValidity = validAtNow,
+            )
+        }
+
+        // 3. Root SD-JWT carrying delegate_payload has its delegate_payload nbf/exp checked too
+        val expiredRootDelegate = buildJsonObject {
+            put("vct", "mandate.checkout.open.1")
+            putJsonObject("cnf") { put("jwk", agentJwk) }
+            put("exp", (now - 1.seconds).epochSeconds)
+        }
+        val expiredRootDelegateDisc = arrayDisclosure(expiredRootDelegate, salt = "salt-root-dp-12345678")
+        val expiredRootDelegateDigest = digestOf(expiredRootDelegateDisc)
+        val rootWithExpiredDelegateJwt = buildJwt(
+            type = "dc+sd-jwt",
+            key = actors.issuer.asymmetricKey,
+            creationTime = now - 5.seconds,
+        ) {
+            put("iss", "https://issuer.example.com")
+            put("vct", "com.example.root_delegate")
+            put("exp", (now + 1.days).epochSeconds)
+            put("_sd_alg", "sha-256")
+            putJsonArray("delegate_payload") {
+                add(buildJsonObject { put("...", expiredRootDelegateDigest) })
+            }
+        }
+        val rootWithExpiredDelegate = SdJwt.fromCompactSerialization(
+            "$rootWithExpiredDelegateJwt~$expiredRootDelegateDisc~"
+        )
+        val fromRootDelegate = rootWithExpiredDelegate.delegate(
+            signingKey = agentSigner,
+            nonce = "n-rdp",
+            audience = "https://merchant.example.org",
+            delegatePayloads = listOf(
+                DelegatePayload.fromJsonObject(buildJsonObject {
+                    put("vct", "mandate.checkout.1")
+                    put("exp", (now + 1.days).epochSeconds)
+                })
+            ),
+            creationTime = now,
+        )
+        assertFailsWithMessage<IllegalStateException>("root SD-JWT delegate_payload[0]") {
+            fromRootDelegate.verify(
+                issuerKey = actors.issuer.privateKey.publicKey,
+                checkNonce = { it == "n-rdp" },
+                checkAudience = { it == "https://merchant.example.org" },
+                checkCreationTime = { it == now },
+                checkValidity = requireExpValidAtNow,
+            )
+        }
+
+        // 4. Hop with nbf/exp only in delegate_payload (not outer jwtBody) satisfies strict exp!=null
+        //    and rejects expired exp or future nbf in intermediate or terminal hops
+        val openHopOnlyPayloadExp = validRoot.delegate(
+            signingKey = holderSigner,
+            nonce = "n-h0",
+            audience = "https://agent.example.org",
+            delegatePayloads = listOf(
+                DelegatePayload.fromJsonObject(buildJsonObject {
+                    put("vct", "mandate.checkout.open.1")
+                    putJsonObject("cnf") { put("jwk", agentJwk) }
+                    put("nbf", (now - 30.seconds).epochSeconds)
+                    put("exp", (now + 1.days).epochSeconds)
+                })
+            ),
+            creationTime = now - 5.seconds,
+        )
+        val twoHopOnlyPayloadExp = openHopOnlyPayloadExp.delegate(
+            signingKey = agentSigner,
+            nonce = "n-h1",
+            audience = "https://merchant.example.org",
+            delegatePayloads = listOf(
+                DelegatePayload.fromJsonObject(buildJsonObject {
+                    put("vct", "mandate.checkout.1")
+                    put("exp", (now + 60.seconds).epochSeconds)
+                })
+            ),
+            creationTime = now,
+        )
+        twoHopOnlyPayloadExp.verify(
+            issuerKey = actors.issuer.privateKey.publicKey,
+            checkNonce = { it == "n-h1" },
+            checkAudience = { it == "https://merchant.example.org" },
+            checkCreationTime = { it == now },
+            checkValidity = requireExpValidAtNow,
+        )
+
+        val futureNbfHop0 = validRoot.delegate(
+            signingKey = holderSigner,
+            nonce = "n-h0-nbf",
+            audience = "https://agent.example.org",
+            delegatePayloads = listOf(
+                DelegatePayload.fromJsonObject(buildJsonObject {
+                    put("vct", "mandate.checkout.open.1")
+                    putJsonObject("cnf") { put("jwk", agentJwk) }
+                    put("nbf", (now + 30.seconds).epochSeconds)
+                    put("exp", (now + 1.days).epochSeconds)
+                })
+            ),
+            creationTime = now - 5.seconds,
+        ).delegate(
+            signingKey = agentSigner,
+            nonce = "n-h1-nbf",
+            audience = "https://merchant.example.org",
+            delegatePayloads = listOf(
+                DelegatePayload.fromJsonObject(buildJsonObject {
+                    put("vct", "mandate.checkout.1")
+                    put("exp", (now + 60.seconds).epochSeconds)
+                })
+            ),
+            creationTime = now,
+        )
+        assertFailsWithMessage<IllegalStateException>("KB-SD-JWT hop 0 delegate_payload[0]") {
+            futureNbfHop0.verify(
+                issuerKey = actors.issuer.privateKey.publicKey,
+                checkNonce = { it == "n-h1-nbf" },
+                checkAudience = { it == "https://merchant.example.org" },
+                checkCreationTime = { it == now },
+                checkValidity = validAtNow,
+            )
+        }
+
+        // 5. Hop with nbf/exp only on outer jwtBody satisfies strict exp!=null and rejects expired/future
+        val outerOnlyValid = validRoot.delegate(
+            signingKey = holderSigner,
+            nonce = "n-outer-ok",
+            audience = "https://merchant.example.org",
+            delegatePayloads = listOf(DelegatePayload.fromJsonObject(closedCheckoutMandate())),
+            creationTime = now,
+        ) {
+            put("nbf", (now - 10.seconds).epochSeconds)
+            put("exp", (now + 60.seconds).epochSeconds)
+        }
+        outerOnlyValid.verify(
+            issuerKey = actors.issuer.privateKey.publicKey,
+            checkNonce = { it == "n-outer-ok" },
+            checkAudience = { it == "https://merchant.example.org" },
+            checkCreationTime = { it == now },
+            checkValidity = requireExpValidAtNow,
+        )
+
+        val outerOnlyExpired = validRoot.delegate(
+            signingKey = holderSigner,
+            nonce = "n-outer-exp",
+            audience = "https://merchant.example.org",
+            delegatePayloads = listOf(DelegatePayload.fromJsonObject(closedCheckoutMandate())),
+            creationTime = now,
+        ) {
+            put("exp", (now - 1.seconds).epochSeconds)
+        }
+        assertFailsWithMessage<IllegalStateException>("KB-SD-JWT hop 0") {
+            outerOnlyExpired.verify(
+                issuerKey = actors.issuer.privateKey.publicKey,
+                checkNonce = { it == "n-outer-exp" },
+                checkAudience = { it == "https://merchant.example.org" },
+                checkCreationTime = { it == now },
+                checkValidity = validAtNow,
+            )
+        }
+
+        // 6. Both outer jwtBody and delegate_payload carry nbf/exp: BOTH are enforced
+        val outerExpiredInnerValid = validRoot.delegate(
+            signingKey = holderSigner,
+            nonce = "n-both-1",
+            audience = "https://merchant.example.org",
+            delegatePayloads = listOf(
+                DelegatePayload.fromJsonObject(buildJsonObject {
+                    put("vct", "mandate.checkout.1")
+                    put("exp", (now + 60.seconds).epochSeconds)
+                })
+            ),
+            creationTime = now,
+        ) {
+            put("exp", (now - 1.seconds).epochSeconds)
+        }
+        assertFailsWithMessage<IllegalStateException>("KB-SD-JWT hop 0") {
+            outerExpiredInnerValid.verify(
+                issuerKey = actors.issuer.privateKey.publicKey,
+                checkNonce = { it == "n-both-1" },
+                checkAudience = { it == "https://merchant.example.org" },
+                checkCreationTime = { it == now },
+                checkValidity = validAtNow,
+            )
+        }
+
+        val outerValidInnerExpired = validRoot.delegate(
+            signingKey = holderSigner,
+            nonce = "n-both-2",
+            audience = "https://merchant.example.org",
+            delegatePayloads = listOf(
+                DelegatePayload.fromJsonObject(buildJsonObject {
+                    put("vct", "mandate.checkout.1")
+                    put("exp", (now - 1.seconds).epochSeconds)
+                })
+            ),
+            creationTime = now,
+        ) {
+            put("exp", (now + 60.seconds).epochSeconds)
+        }
+        assertFailsWithMessage<IllegalStateException>("KB-SD-JWT hop 0 delegate_payload[0]") {
+            outerValidInnerExpired.verify(
+                issuerKey = actors.issuer.privateKey.publicKey,
+                checkNonce = { it == "n-both-2" },
+                checkAudience = { it == "https://merchant.example.org" },
+                checkCreationTime = { it == now },
+                checkValidity = validAtNow,
+            )
+        }
+
+        // 7. Hop with neither outer nor delegate_payload nbf/exp: passes lenient, fails strict exp!=null
+        val unboundedHop = validRoot.delegate(
+            signingKey = holderSigner,
+            nonce = "n-unbounded",
+            audience = "https://merchant.example.org",
+            delegatePayloads = listOf(DelegatePayload.fromJsonObject(closedCheckoutMandate())),
+            creationTime = now,
+        )
+        unboundedHop.verify(
+            issuerKey = actors.issuer.privateKey.publicKey,
+            checkNonce = { it == "n-unbounded" },
+            checkAudience = { it == "https://merchant.example.org" },
+            checkCreationTime = { it == now },
+            checkValidity = validAtNow,
+        )
+        assertFailsWithMessage<IllegalStateException>("KB-SD-JWT hop 0 delegate_payload[0]") {
+            unboundedHop.verify(
+                issuerKey = actors.issuer.privateKey.publicKey,
+                checkNonce = { it == "n-unbounded" },
+                checkAudience = { it == "https://merchant.example.org" },
+                checkCreationTime = { it == now },
+                checkValidity = requireExpValidAtNow,
+            )
+        }
+
+        // 8. Terminal KB-JWT: standard kb+jwt (without nbf/exp) does not trigger checkValidity,
+        //    whereas a KB-JWT carrying nbf/exp is checked
+        val standardKb = openHopOnlyPayloadExp.present(
+            signingKey = agentSigner,
+            nonce = "n-kb-std",
+            audience = "https://merchant.example.org",
+            creationTime = now,
+        )
+        val observedWindows = mutableListOf<Pair<Instant?, Instant?>>()
+        standardKb.verify(
+            issuerKey = actors.issuer.privateKey.publicKey,
+            checkNonce = { it == "n-kb-std" },
+            checkAudience = { it == "https://merchant.example.org" },
+            checkCreationTime = { it == now },
+            checkValidity = { validFrom, validUntil ->
+                observedWindows.add(validFrom to validUntil)
+                requireExpValidAtNow(validFrom, validUntil)
+            },
+        )
+        // Invoked once for root and once for hop 0 delegate_payload[0], not for standard KB-JWT
+        assertEquals(2, observedWindows.size)
+
+        val expiredKb = openHopOnlyPayloadExp.present(
+            signingKey = agentSigner,
+            nonce = "n-kb-exp",
+            audience = "https://merchant.example.org",
+            creationTime = now,
+        ) {
+            put("exp", (now - 1.seconds).epochSeconds)
+        }
+        assertFailsWithMessage<IllegalStateException>("terminal KB-JWT") {
+            expiredKb.verify(
+                issuerKey = actors.issuer.privateKey.publicKey,
+                checkNonce = { it == "n-kb-exp" },
+                checkAudience = { it == "https://merchant.example.org" },
+                checkCreationTime = { it == now },
+                checkValidity = validAtNow,
+            )
+        }
+
+        val futureNbfKb = openHopOnlyPayloadExp.present(
+            signingKey = agentSigner,
+            nonce = "n-kb-nbf",
+            audience = "https://merchant.example.org",
+            creationTime = now,
+        ) {
+            put("nbf", (now + 30.seconds).epochSeconds)
+        }
+        assertFailsWithMessage<IllegalStateException>("terminal KB-JWT") {
+            futureNbfKb.verify(
+                issuerKey = actors.issuer.privateKey.publicKey,
+                checkNonce = { it == "n-kb-nbf" },
+                checkAudience = { it == "https://merchant.example.org" },
+                checkCreationTime = { it == now },
+                checkValidity = validAtNow,
+            )
+        }
+    }
 }

@@ -3183,4 +3183,303 @@ class DelegatedSdJwtTest {
             )
         }
     }
+
+    @Test
+    fun splitByDelegatePayloadFansOutMultiPayloadChainWithNestedDisclosures() = runTest {
+        val actors = createActors()
+
+        // Payload 0 with nested array-element and object-claim selective disclosures.
+        val merchant0Disc = arrayDisclosure(
+            buildJsonObject {
+                put("id", "m0")
+                put("name", "Coffee Shop")
+            },
+            salt = "salt-split-m0-12345678",
+        )
+        val note0Disc = objectDisclosure(
+            name = "checkout_note",
+            value = buildJsonObject { put("reference", "order-100") },
+            salt = "salt-split-n0-12345678",
+        )
+        val note0Digest = digestOf(note0Disc)
+        val merchant0Digest = digestOf(merchant0Disc)
+        val payload0Obj = buildJsonObject {
+            put("vct", "mandate.checkout.1")
+            put("checkout_hash", "hash-0")
+            putJsonArray("_sd") { add(note0Digest) }
+            putJsonArray("allowed_merchants") {
+                add(buildJsonObject { put("...", merchant0Digest) })
+            }
+        }
+        val payload0Disc = arrayDisclosure(payload0Obj, salt = "salt-split-p0-12345678")
+
+        // Payload 1 with its own nested array-element and object-claim selective disclosures.
+        val method1Disc = arrayDisclosure(
+            buildJsonObject {
+                put("network", "card")
+                put("last4", "4444")
+            },
+            salt = "salt-split-m1-12345678",
+        )
+        val payee1Disc = objectDisclosure(
+            name = "payee",
+            value = buildJsonObject { put("name", "Grocery Co") },
+            salt = "salt-split-p1n-1234567",
+        )
+        val payee1Digest = digestOf(payee1Disc)
+        val method1Digest = digestOf(method1Disc)
+        val payload1Obj = buildJsonObject {
+            put("vct", "mandate.payment.1")
+            put("transaction_id", "tx-200")
+            putJsonArray("_sd") { add(payee1Digest) }
+            putJsonArray("payment_methods") {
+                add(buildJsonObject { put("...", method1Digest) })
+            }
+        }
+        val payload1Disc = arrayDisclosure(payload1Obj, salt = "salt-split-p1-12345678")
+
+        val delegated = actors.rootCredential.delegate(
+            signingKey = AsymmetricKey.anonymous(actors.holderKey, Algorithm.ES256),
+            nonce = "n-split",
+            audience = "https://verifier.example.org",
+            delegatePayloads = listOf(
+                DelegatePayload.fromArrayDisclosure(payload0Disc, listOf(merchant0Disc, note0Disc)),
+                DelegatePayload.fromArrayDisclosure(payload1Disc, listOf(method1Disc, payee1Disc)),
+            ),
+            creationTime = actors.now,
+        )
+
+        // Unsplit multi-payload presentation is rejected when allowMultipleDelegatePayloads = false.
+        assertFailsWithMessage<IllegalStateException>("expected 1") {
+            delegated.verify(
+                issuerKey = actors.issuer.privateKey.publicKey,
+                checkNonce = { it == "n-split" },
+                checkAudience = { it == "https://verifier.example.org" },
+                checkCreationTime = { it == actors.now },
+                allowMultipleDelegatePayloads = false,
+            )
+        }
+
+        val splits = delegated.splitByDelegatePayload()
+        assertEquals(2, splits.size)
+
+        // Split 0 retains only payload 0 and its nested disclosures; sibling disclosures are absent.
+        val split0 = splits[0]
+        assertTrue(payload0Disc in split0.compactSerialization)
+        assertTrue(merchant0Disc in split0.compactSerialization)
+        assertTrue(note0Disc in split0.compactSerialization)
+        assertFalse(payload1Disc in split0.compactSerialization)
+        assertFalse(method1Disc in split0.compactSerialization)
+        assertFalse(payee1Disc in split0.compactSerialization)
+        assertEquals(listOf(split0), split0.splitByDelegatePayload())
+
+        val verified0 = DelegatedSdJwt.fromCompactSerialization(split0.compactSerialization).verify(
+            issuerKey = actors.issuer.privateKey.publicKey,
+            checkNonce = { it == "n-split" },
+            checkAudience = { it == "https://verifier.example.org" },
+            checkCreationTime = { it == actors.now },
+            allowMultipleDelegatePayloads = false,
+        )
+        assertEquals(1, verified0.finalDelegatePayloads.size)
+        val resolved0 = verified0.finalDelegatePayloads.single()
+        assertEquals("mandate.checkout.1", resolved0["vct"]!!.jsonPrimitive.content)
+        assertEquals(
+            "Coffee Shop",
+            resolved0["allowed_merchants"]!!.jsonArray.single().jsonObject["name"]!!.jsonPrimitive.content,
+        )
+        assertEquals(
+            "order-100",
+            resolved0["checkout_note"]!!.jsonObject["reference"]!!.jsonPrimitive.content,
+        )
+
+        // Split 1 retains only payload 1 and its nested disclosures; sibling disclosures are absent.
+        val split1 = splits[1]
+        assertTrue(payload1Disc in split1.compactSerialization)
+        assertTrue(method1Disc in split1.compactSerialization)
+        assertTrue(payee1Disc in split1.compactSerialization)
+        assertFalse(payload0Disc in split1.compactSerialization)
+        assertFalse(merchant0Disc in split1.compactSerialization)
+        assertFalse(note0Disc in split1.compactSerialization)
+        assertEquals(listOf(split1), split1.splitByDelegatePayload())
+
+        val verified1 = DelegatedSdJwt.fromCompactSerialization(split1.compactSerialization).verify(
+            issuerKey = actors.issuer.privateKey.publicKey,
+            checkNonce = { it == "n-split" },
+            checkAudience = { it == "https://verifier.example.org" },
+            checkCreationTime = { it == actors.now },
+            allowMultipleDelegatePayloads = false,
+        )
+        assertEquals(1, verified1.finalDelegatePayloads.size)
+        val resolved1 = verified1.finalDelegatePayloads.single()
+        assertEquals("mandate.payment.1", resolved1["vct"]!!.jsonPrimitive.content)
+        assertEquals(
+            "4444",
+            resolved1["payment_methods"]!!.jsonArray.single().jsonObject["last4"]!!.jsonPrimitive.content,
+        )
+        assertEquals(
+            "Grocery Co",
+            resolved1["payee"]!!.jsonObject["name"]!!.jsonPrimitive.content,
+        )
+    }
+
+    @Test
+    fun splitByDelegatePayloadPreservesPrecedingHopsAndRejectsKeyBoundChains() = runTest {
+        val actors = createActors()
+
+        val hop0 = actors.rootCredential.delegate(
+            signingKey = AsymmetricKey.anonymous(actors.holderKey, Algorithm.ES256),
+            nonce = "n-hop0",
+            audience = "https://agent.example.org",
+            delegatePayloads = listOf(DelegatePayload.fromJsonObject(openCheckoutMandate(actors.agentKey))),
+            creationTime = actors.now - 5.seconds,
+        )
+
+        val subAgentJwk = actors.subAgentKey.publicKey.toJwk()
+        val openPayload0 = buildJsonObject {
+            put("vct", "mandate.checkout.open.1")
+            put("scope", "merchant-a")
+            putJsonObject("cnf") { put("jwk", subAgentJwk) }
+        }
+        val openPayload1 = buildJsonObject {
+            put("vct", "mandate.checkout.open.1")
+            put("scope", "merchant-b")
+            putJsonObject("cnf") { put("jwk", subAgentJwk) }
+        }
+        val twoHopMulti = hop0.delegate(
+            signingKey = AsymmetricKey.anonymous(actors.agentKey, Algorithm.ES256),
+            nonce = "n-hop1",
+            audience = "https://subagent.example.org",
+            delegatePayloads = listOf(
+                DelegatePayload.fromJsonObject(openPayload0),
+                DelegatePayload.fromJsonObject(openPayload1),
+            ),
+            creationTime = actors.now - 2.seconds,
+        )
+
+        val splits = twoHopMulti.splitByDelegatePayload()
+        assertEquals(2, splits.size)
+
+        val scopes = listOf("merchant-a", "merchant-b")
+        for ((index, split) in splits.withIndex()) {
+            assertEquals(2, split.delegations.size)
+            assertEquals(hop0.delegations[0].compactSerialization, split.delegations[0].compactSerialization)
+
+            // Each split chain can be independently presented with a KB-JWT and verified.
+            val presented = split.present(
+                signingKey = AsymmetricKey.anonymous(actors.subAgentKey, Algorithm.ES256),
+                nonce = "kb-nonce-$index",
+                audience = "https://${scopes[index]}.example.org",
+                creationTime = actors.now,
+            )
+            val verified = DelegatedSdJwt.fromCompactSerialization(presented.compactSerialization).verify(
+                issuerKey = actors.issuer.privateKey.publicKey,
+                checkNonce = { it == "kb-nonce-$index" },
+                checkAudience = { it == "https://${scopes[index]}.example.org" },
+                checkCreationTime = { it == actors.now },
+                allowMultipleDelegatePayloads = false,
+            )
+            assertEquals(2, verified.delegations.size)
+            assertEquals(
+                scopes[index],
+                verified.finalDelegatePayloads.single()["scope"]!!.jsonPrimitive.content,
+            )
+
+            // Splitting an already keyBound chain (dSD-JWT+KB) must throw IllegalStateException.
+            assertFailsWithMessage<IllegalStateException>("KB-JWT") {
+                presented.splitByDelegatePayload()
+            }
+        }
+    }
+
+    @Test
+    fun sdJwtSplitByDelegatePayloadHandlesSingleAndNonDelegateDisclosures() = runTest {
+        val actors = createActors()
+
+        // 1. Regular SD-JWT without delegate_payload returns listOf(this).
+        assertEquals(listOf(actors.rootCredential), actors.rootCredential.splitByDelegatePayload())
+
+        // 2. Single-payload DelegatedSdJwt and single-payload SdJwt return listOf(this).
+        val singleHop = actors.rootCredential.delegate(
+            signingKey = AsymmetricKey.anonymous(actors.holderKey, Algorithm.ES256),
+            nonce = "n-one",
+            audience = "aud-one",
+            delegatePayloads = listOf(DelegatePayload.fromJsonObject(closedPaymentMandate())),
+            creationTime = actors.now,
+        )
+        assertEquals(listOf(singleHop), singleHop.splitByDelegatePayload())
+        assertEquals(listOf(singleHop.delegations.single()), singleHop.delegations.single().splitByDelegatePayload())
+
+        // 3. Single in-the-clear delegate_payload object returns listOf(this).
+        val clearSingleJwt = buildRawKbSdJwt(
+            type = DelegatedSdJwt.TYPE_KB_SD_JWT,
+            signingKey = actors.holderKey,
+            precedingCompactSerialization = actors.rootCredential.compactSerialization,
+            nonce = "n-clear",
+            audience = "aud-clear",
+            creationTime = actors.now,
+            delegatePayloadElements = listOf(closedPaymentMandate()),
+        )
+        val clearSingleSdJwt = SdJwt.fromCompactSerialization("$clearSingleJwt~")
+        assertEquals(listOf(clearSingleSdJwt), clearSingleSdJwt.splitByDelegatePayload())
+
+        // 4. SdJwt with non-delegate_payload disclosures, a decoy digest, and two disclosed payloads
+        //    preserves non-delegate disclosures and splits only across the disclosed payload indices.
+        val extraClaimDisc = objectDisclosure(
+            name = "department",
+            value = buildJsonObject { put("code", "eng") },
+            salt = "salt-dept-1234567890ab",
+        )
+        val payload0Disc = arrayDisclosure(
+            buildJsonObject { put("id", "p0") },
+            salt = "salt-root-p0-123456789",
+        )
+        val decoyDigest = digestOf("decoy-not-disclosed")
+        val payload2Disc = arrayDisclosure(
+            buildJsonObject { put("id", "p2") },
+            salt = "salt-root-p2-123456789",
+        )
+        val extraClaimDigest = digestOf(extraClaimDisc)
+        val payload0Digest = digestOf(payload0Disc)
+        val payload2Digest = digestOf(payload2Disc)
+        val mixedJwt = buildJwt(
+            type = "dc+sd-jwt",
+            key = actors.issuer.asymmetricKey,
+            creationTime = actors.now,
+        ) {
+            put("iss", "https://issuer.example.com")
+            put("_sd_alg", "sha-256")
+            putJsonArray("_sd") { add(extraClaimDigest) }
+            putJsonArray("delegate_payload") {
+                add(buildJsonObject { put("...", payload0Digest) })
+                add(buildJsonObject { put("...", decoyDigest) })
+                add(buildJsonObject { put("...", payload2Digest) })
+            }
+        }
+        val mixedSdJwt = SdJwt.fromCompactSerialization(
+            "$mixedJwt~$extraClaimDisc~$payload0Disc~$payload2Disc~"
+        )
+
+        val splitSdJwts = mixedSdJwt.splitByDelegatePayload()
+        assertEquals(2, splitSdJwts.size)
+
+        assertTrue(extraClaimDisc in splitSdJwts[0].disclosures)
+        assertTrue(payload0Disc in splitSdJwts[0].disclosures)
+        assertFalse(payload2Disc in splitSdJwts[0].disclosures)
+        val verifiedSd0 = splitSdJwts[0].verify(actors.issuer.privateKey.publicKey)
+        assertEquals("eng", verifiedSd0["department"]!!.jsonObject["code"]!!.jsonPrimitive.content)
+        assertEquals(
+            "p0",
+            verifiedSd0["delegate_payload"]!!.jsonArray.single().jsonObject["id"]!!.jsonPrimitive.content,
+        )
+
+        assertTrue(extraClaimDisc in splitSdJwts[1].disclosures)
+        assertTrue(payload2Disc in splitSdJwts[1].disclosures)
+        assertFalse(payload0Disc in splitSdJwts[1].disclosures)
+        val verifiedSd1 = splitSdJwts[1].verify(actors.issuer.privateKey.publicKey)
+        assertEquals("eng", verifiedSd1["department"]!!.jsonObject["code"]!!.jsonPrimitive.content)
+        assertEquals(
+            "p2",
+            verifiedSd1["delegate_payload"]!!.jsonArray.single().jsonObject["id"]!!.jsonPrimitive.content,
+        )
+    }
 }

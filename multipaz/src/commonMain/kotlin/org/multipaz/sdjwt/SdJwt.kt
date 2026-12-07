@@ -1067,6 +1067,51 @@ class SdJwt private constructor(
         additionalClaimBuilderAction = additionalClaimBuilderAction,
     )
 
+    /**
+     * Splits this [SdJwt] into one independent single-payload [SdJwt] per disclosed entry in
+     * `delegate_payload`.
+     *
+     * Each returned [SdJwt] retains the original JWS signature and all disclosures outside
+     * `delegate_payload`, together with only the disclosures belonging to a single disclosed
+     * `delegate_payload` entry (including any nested selective disclosures inside it), dropping
+     * sibling `delegate_payload` disclosures.
+     *
+     * If `delegate_payload` is absent or contains at most one disclosed entry, returns
+     * `listOf(this)`.
+     *
+     * @return a list containing one [SdJwt] per disclosed `delegate_payload` entry, or
+     *   `listOf(this)` if no split is needed.
+     * @throws IllegalArgumentException if the SD-JWT structure or disclosures are invalid or
+     *   exceed maximum nesting depth.
+     * @throws CancellationException if the coroutine is cancelled.
+     */
+    @Throws(IllegalArgumentException::class, CancellationException::class)
+    suspend fun splitByDelegatePayload(): List<SdJwt> {
+        val delegatePayload = jwtBody["delegate_payload"] as? JsonArray ?: return listOf(this)
+        val disclosedIndices = delegatePayload.indices.filter { index ->
+            val obj = delegatePayload[index] as? JsonObject ?: return@filter false
+            if (obj.size == 1 && "..." in obj) {
+                val digest = (obj["..."] as? JsonPrimitive)?.takeIf { it.isString }?.content
+                digest != null && digest in hashToDisclosureString
+            } else {
+                delegatePayload.size == 1
+            }
+        }
+        return if (disclosedIndices.size <= 1) {
+            listOf(this)
+        } else {
+            val delegatePayloadKey = JsonPrimitive("delegate_payload")
+            disclosedIndices.map { idx ->
+                val targetIndex = JsonPrimitive(idx)
+                filter { path, _ ->
+                    path.isEmpty() ||
+                        path[0] != delegatePayloadKey ||
+                        (path.size >= 2 && path[1] == targetIndex)
+                }
+            }
+        }
+    }
+
     companion object {
         /**
          * Returns `true` if [requestedPath] covers [revealedPath].

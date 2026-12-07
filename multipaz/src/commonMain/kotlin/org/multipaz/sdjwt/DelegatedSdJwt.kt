@@ -482,6 +482,58 @@ class DelegatedSdJwt private constructor(
     }
 
     /**
+     * Splits this [DelegatedSdJwt] into one independent single-payload chain per disclosed entry
+     * in the final `KB-SD-JWT` hop's `delegate_payload`.
+     *
+     * Each returned [DelegatedSdJwt] preserves [rootSdJwt], all preceding delegation hops, and the
+     * final hop's signature and chain binding while retaining only the disclosures for a single
+     * `delegate_payload` entry (along with any disclosures outside `delegate_payload` and nested
+     * disclosures within that entry), dropping sibling `delegate_payload` disclosures.
+     *
+     * Only permitted when `!keyBound`, because a trailing `KB-JWT`'s `sd_hash` commits to all
+     * disclosures of the final hop.
+     *
+     * If the final hop contains at most one disclosed `delegate_payload` entry, returns
+     * `listOf(this)`.
+     *
+     * @return a list containing one [DelegatedSdJwt] per disclosed entry in the final hop's
+     *   `delegate_payload`, or `listOf(this)` if no split is needed.
+     * @throws IllegalStateException if this [DelegatedSdJwt] is already [keyBound].
+     * @throws IllegalArgumentException if the final delegation hop's SD-JWT structure or
+     *   disclosures are invalid or exceed maximum nesting depth.
+     * @throws CancellationException if the coroutine is cancelled.
+     */
+    @Throws(
+        IllegalStateException::class,
+        IllegalArgumentException::class,
+        CancellationException::class,
+    )
+    suspend fun splitByDelegatePayload(): List<DelegatedSdJwt> {
+        check(!keyBound) {
+            "Cannot split delegate payloads after a KB-JWT has been attached"
+        }
+        val splitLastHops = delegations.last().splitByDelegatePayload()
+        return if (splitLastHops.size <= 1) {
+            listOf(this)
+        } else {
+            val precedingHops = delegations.dropLast(1)
+            splitLastHops.map { splitHop ->
+                val updatedDelegations = precedingHops + splitHop
+                DelegatedSdJwt(
+                    compactSerialization = buildCompactSerialization(
+                        rootSdJwt = rootSdJwt,
+                        delegations = updatedDelegations,
+                        keyBinding = null,
+                    ),
+                    rootSdJwt = rootSdJwt,
+                    delegations = updatedDelegations,
+                    keyBinding = null,
+                )
+            }
+        }
+    }
+
+    /**
      * Verifies the entire delegation chain according to Section 6 of
      * `draft-ietf-oauth-delegate-sd-jwt`.
      *

@@ -468,6 +468,59 @@ class DelegatedSdJwt private constructor(
         )
     }
 
+    /**
+     * Filters nested disclosures inside the `delegate_payload` entry at [payloadIndex] of the
+     * `KB-SD-JWT` hop at [hopIndex] using payload-relative paths.
+     *
+     * Unlike [filterDelegation], which passes full hop-relative paths
+     * (`["delegate_payload", idx, ...]`), this helper automatically retains the selected
+     * `delegate_payload` array-element disclosure itself, leaves sibling payload entries and
+     * disclosures outside `delegate_payload` untouched, and passes paths relative to the selected
+     * payload object (for example, `["allowed_merchants", 0]`) to [includeDisclosure].
+     *
+     * Filtering an intermediate hop (`hopIndex < delegations.lastIndex`) requires the following
+     * hop to bind via `issuer_jwt_hash`. Filtering the final hop requires `!keyBound`.
+     *
+     * Note that keeping an ancestor disclosure whose value contains plain (non-selectively-disclosable)
+     * object members or array elements reveals all of those plain members or elements on the wire;
+     * callers needing the complete set of revealed claims can inspect [SdJwt.getRevealedClaims] on
+     * the filtered hop or use [SdJwt.filterWithRevealedClaims].
+     *
+     * @param hopIndex index in [delegations] to filter; defaults to the last hop.
+     * @param payloadIndex index in `delegate_payload` whose nested disclosures are filtered;
+     *   defaults to `0`.
+     * @param includeDisclosure predicate receiving payload-relative claim paths and disclosed
+     *   values to determine which nested disclosures inside the selected payload to keep.
+     * @return a new [DelegatedSdJwt] with the filtered delegation hop.
+     * @throws IllegalArgumentException if [hopIndex] is out of bounds for [delegations] or if the
+     *   hop's SD-JWT structure or disclosures are invalid.
+     * @throws IllegalStateException if a subsequent hop or terminal `KB-JWT` binds its
+     *   disclosures via `sd_hash`.
+     * @throws CancellationException if the coroutine is cancelled.
+     */
+    @Throws(
+        IllegalArgumentException::class,
+        IllegalStateException::class,
+        CancellationException::class,
+    )
+    suspend fun filterDelegatePayload(
+        hopIndex: Int = delegations.lastIndex,
+        payloadIndex: Int = 0,
+        includeDisclosure: (path: JsonArray, value: JsonElement) -> Boolean,
+    ): DelegatedSdJwt = filterDelegation(hopIndex) { path, value ->
+        val firstSegment = (path.firstOrNull() as? JsonPrimitive)?.takeIf { it.isString }?.content
+        if (firstSegment != "delegate_payload" || path.size < 2) {
+            true
+        } else {
+            val elemIndex = (path[1] as? JsonPrimitive)?.takeIf { !it.isString }?.content?.toIntOrNull()
+            if (elemIndex != payloadIndex || path.size == 2) {
+                true
+            } else {
+                includeDisclosure(JsonArray(path.subList(2, path.size)), value)
+            }
+        }
+    }
+
     private fun validateFilterDelegationTarget(hopIndex: Int) {
         require(hopIndex in delegations.indices) {
             "hopIndex $hopIndex out of bounds for ${delegations.size} delegation hop(s)"

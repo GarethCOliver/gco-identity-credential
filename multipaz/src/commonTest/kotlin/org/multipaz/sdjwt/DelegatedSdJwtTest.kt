@@ -1104,6 +1104,304 @@ class DelegatedSdJwtTest {
         )
     }
 
+    @Test
+    fun filterDelegatePayloadUsesPayloadRelativePathsAndRetainsEnvelope() = runTest {
+        val actors = createActors()
+
+        val merchant1 = buildJsonObject {
+            put("id", "m1")
+            put("name", "Selected Shop")
+        }
+        val merchant2 = buildJsonObject {
+            put("id", "m2")
+            put("name", "Hidden Competitor")
+        }
+        val payee = buildJsonObject { put("name", "Payee Co") }
+        val merchant1Disc = arrayDisclosure(merchant1, salt = "salt-p0-m1-1234567890")
+        val merchant2Disc = arrayDisclosure(merchant2, salt = "salt-p0-m2-1234567890")
+        val payeeDisc = objectDisclosure("payee", payee, salt = "salt-p0-payee-1234567")
+        val merchant1Digest = digestOf(merchant1Disc)
+        val merchant2Digest = digestOf(merchant2Disc)
+        val payeeDigest = digestOf(payeeDisc)
+
+        val agentJwk = actors.agentKey.publicKey.toJwk()
+        val checkoutObj = buildJsonObject {
+            put("vct", "mandate.checkout.open.1")
+            putJsonObject("cnf") { put("jwk", agentJwk) }
+            putJsonArray("_sd") { add(payeeDigest) }
+            putJsonArray("allowed_merchants") {
+                add(buildJsonObject { put("...", merchant1Digest) })
+                add(buildJsonObject { put("...", merchant2Digest) })
+            }
+        }
+        val checkoutDisc = arrayDisclosure(checkoutObj, salt = "salt-p0-env-123456789")
+
+        val delegated = actors.rootCredential.delegate(
+            signingKey = AsymmetricKey.anonymous(actors.holderKey, Algorithm.ES256),
+            nonce = "n-rel",
+            audience = "https://agent.example.org",
+            delegatePayloads = listOf(
+                DelegatePayload.fromArrayDisclosure(
+                    arrayDisclosure = checkoutDisc,
+                    disclosures = listOf(merchant1Disc, merchant2Disc, payeeDisc),
+                )
+            ),
+            creationTime = actors.now,
+        )
+
+        // Predicate receives payload-relative paths (never prefixed with ["delegate_payload", 0]).
+        val observed = mutableListOf<Pair<JsonArray, JsonElement>>()
+        val keepFirstMerchant = delegated.filterDelegatePayload { path, value ->
+            observed.add(path to value)
+            path == buildJsonArray {
+                add("allowed_merchants")
+                add(0)
+            }
+        }
+        assertEquals(
+            listOf<Pair<JsonArray, JsonElement>>(
+                buildJsonArray {
+                    add("allowed_merchants")
+                    add(0)
+                } to merchant1,
+                buildJsonArray {
+                    add("allowed_merchants")
+                    add(1)
+                } to merchant2,
+                buildJsonArray { add("payee") } to payee,
+            ),
+            observed,
+        )
+        assertTrue(checkoutDisc in keepFirstMerchant.delegations[0].disclosures)
+        assertTrue(merchant1Disc in keepFirstMerchant.delegations[0].disclosures)
+        assertFalse(merchant2Disc in keepFirstMerchant.delegations[0].disclosures)
+        assertFalse(payeeDisc in keepFirstMerchant.delegations[0].disclosures)
+
+        val verifiedFiltered = DelegatedSdJwt.fromCompactSerialization(keepFirstMerchant.compactSerialization)
+            .verify(
+                issuerKey = actors.issuer.privateKey.publicKey,
+                checkNonce = { it == "n-rel" },
+                checkAudience = { it == "https://agent.example.org" },
+                checkCreationTime = { it == actors.now },
+                allowOpenDelegation = true,
+            )
+        val filteredPayload = verifiedFiltered.finalDelegatePayloads.single()
+        assertEquals(JsonArray(listOf(merchant1)), filteredPayload["allowed_merchants"]!!.jsonArray)
+        assertNull(filteredPayload["payee"])
+
+        // Returning false for every nested claim drops all nested disclosures while still retaining
+        // the delegate_payload[0] envelope disclosure itself.
+        val dropAllNested = delegated.filterDelegatePayload { _, _ -> false }
+        assertEquals(listOf(checkoutDisc), dropAllNested.delegations[0].disclosures)
+
+        val verifiedEnvelopeOnly = DelegatedSdJwt.fromCompactSerialization(dropAllNested.compactSerialization)
+            .verify(
+                issuerKey = actors.issuer.privateKey.publicKey,
+                checkNonce = { it == "n-rel" },
+                checkAudience = { it == "https://agent.example.org" },
+                checkCreationTime = { it == actors.now },
+                allowOpenDelegation = true,
+            )
+        val envelopePayload = verifiedEnvelopeOnly.finalDelegatePayloads.single()
+        assertEquals("mandate.checkout.open.1", envelopePayload["vct"]!!.jsonPrimitive.content)
+        assertEquals(JsonArray(emptyList()), envelopePayload["allowed_merchants"]!!.jsonArray)
+        assertNull(envelopePayload["payee"])
+    }
+
+    @Test
+    fun filterDelegatePayloadPreservesSiblingPayloadsAndOuterDisclosures() = runTest {
+        val actors = createActors()
+
+        val merchant1 = buildJsonObject { put("id", "m1") }
+        val merchant2 = buildJsonObject { put("id", "m2") }
+        val merchant1Disc = arrayDisclosure(merchant1, salt = "salt-sib-m1-123456789")
+        val merchant2Disc = arrayDisclosure(merchant2, salt = "salt-sib-m2-123456789")
+        val merchant1Digest = digestOf(merchant1Disc)
+        val merchant2Digest = digestOf(merchant2Disc)
+
+        val agentJwk = actors.agentKey.publicKey.toJwk()
+        val payload0Obj = buildJsonObject {
+            put("vct", "mandate.checkout.open.1")
+            putJsonObject("cnf") { put("jwk", agentJwk) }
+            putJsonArray("allowed_merchants") {
+                add(buildJsonObject { put("...", merchant1Digest) })
+                add(buildJsonObject { put("...", merchant2Digest) })
+            }
+        }
+        val payload0Disc = arrayDisclosure(payload0Obj, salt = "salt-sib-p0-123456789")
+
+        val payee = buildJsonObject { put("name", "Payee Co") }
+        val memo = buildJsonObject { put("note", "Internal memo") }
+        val payeeDisc = objectDisclosure("payee", payee, salt = "salt-sib-payee-123456")
+        val memoDisc = objectDisclosure("memo", memo, salt = "salt-sib-memo-1234567")
+        val payeeDigest = digestOf(payeeDisc)
+        val memoDigest = digestOf(memoDisc)
+        val payload1Obj = buildJsonObject {
+            put("vct", "mandate.payment.1")
+            putJsonArray("_sd") {
+                add(payeeDigest)
+                add(memoDigest)
+            }
+        }
+        val payload1Disc = arrayDisclosure(payload1Obj, salt = "salt-sib-p1-123456789")
+
+        val outerNote = buildJsonObject { put("tag", "hop-level") }
+        val outerDisc = objectDisclosure("outer_note", outerNote, salt = "salt-outer-1234567890")
+        val outerDigest = digestOf(outerDisc)
+
+        val delegated = actors.rootCredential.delegate(
+            signingKey = AsymmetricKey.anonymous(actors.holderKey, Algorithm.ES256),
+            nonce = "n-sib",
+            audience = "https://agent.example.org",
+            delegatePayloads = listOf(
+                DelegatePayload.fromArrayDisclosure(
+                    arrayDisclosure = payload0Disc,
+                    disclosures = listOf(merchant1Disc, merchant2Disc, outerDisc),
+                ),
+                DelegatePayload.fromArrayDisclosure(
+                    arrayDisclosure = payload1Disc,
+                    disclosures = listOf(payeeDisc, memoDisc),
+                ),
+            ),
+            creationTime = actors.now - 2.seconds,
+        ) {
+            putJsonArray("_sd") { add(outerDigest) }
+        }
+
+        // Filtering payloadIndex = 0 with false drops only payload 0's nested disclosures, leaving
+        // payload 0's envelope, payload 1 (with all nested disclosures), and outer_note untouched.
+        val seenForPayload0 = mutableListOf<JsonArray>()
+        val filtered0 = delegated.filterDelegatePayload(payloadIndex = 0) { path, _ ->
+            seenForPayload0.add(path)
+            false
+        }
+        assertEquals(
+            listOf(
+                buildJsonArray {
+                    add("allowed_merchants")
+                    add(0)
+                },
+                buildJsonArray {
+                    add("allowed_merchants")
+                    add(1)
+                },
+            ),
+            seenForPayload0,
+        )
+        val disclosures0 = filtered0.delegations[0].disclosures
+        assertTrue(payload0Disc in disclosures0)
+        assertFalse(merchant1Disc in disclosures0)
+        assertFalse(merchant2Disc in disclosures0)
+        assertTrue(payload1Disc in disclosures0)
+        assertTrue(payeeDisc in disclosures0)
+        assertTrue(memoDisc in disclosures0)
+        assertTrue(outerDisc in disclosures0)
+
+        val verified0 = DelegatedSdJwt.fromCompactSerialization(filtered0.compactSerialization).verify(
+            issuerKey = actors.issuer.privateKey.publicKey,
+            checkNonce = { it == "n-sib" },
+            checkAudience = { it == "https://agent.example.org" },
+            checkCreationTime = { it == actors.now - 2.seconds },
+            allowOpenDelegation = true,
+            allowMultipleDelegatePayloads = true,
+        )
+        assertEquals(outerNote, verified0.delegations[0].processedPayload["outer_note"])
+        assertEquals(JsonArray(emptyList()), verified0.finalDelegatePayloads[0]["allowed_merchants"]!!.jsonArray)
+        assertEquals(payee, verified0.finalDelegatePayloads[1]["payee"])
+        assertEquals(memo, verified0.finalDelegatePayloads[1]["memo"])
+
+        // Filtering payloadIndex = 1 touches only payload 1's nested disclosures and leaves payload 0
+        // and outer_note intact.
+        val seenForPayload1 = mutableListOf<JsonArray>()
+        val filtered1 = delegated.filterDelegatePayload(payloadIndex = 1) { path, _ ->
+            seenForPayload1.add(path)
+            path == buildJsonArray { add("payee") }
+        }
+        assertEquals(
+            listOf(
+                buildJsonArray { add("payee") },
+                buildJsonArray { add("memo") },
+            ),
+            seenForPayload1,
+        )
+        val disclosures1 = filtered1.delegations[0].disclosures
+        assertTrue(payload0Disc in disclosures1)
+        assertTrue(merchant1Disc in disclosures1)
+        assertTrue(merchant2Disc in disclosures1)
+        assertTrue(payload1Disc in disclosures1)
+        assertTrue(payeeDisc in disclosures1)
+        assertFalse(memoDisc in disclosures1)
+        assertTrue(outerDisc in disclosures1)
+
+        val verified1 = DelegatedSdJwt.fromCompactSerialization(filtered1.compactSerialization).verify(
+            issuerKey = actors.issuer.privateKey.publicKey,
+            checkNonce = { it == "n-sib" },
+            checkAudience = { it == "https://agent.example.org" },
+            checkCreationTime = { it == actors.now - 2.seconds },
+            allowOpenDelegation = true,
+            allowMultipleDelegatePayloads = true,
+        )
+        assertEquals(outerNote, verified1.delegations[0].processedPayload["outer_note"])
+        assertEquals(
+            JsonArray(listOf(merchant1, merchant2)),
+            verified1.finalDelegatePayloads[0]["allowed_merchants"]!!.jsonArray,
+        )
+        assertEquals(payee, verified1.finalDelegatePayloads[1]["payee"])
+        assertNull(verified1.finalDelegatePayloads[1]["memo"])
+
+        // Intermediate hop filtering via explicit hopIndex works when the next hop binds with
+        // issuer_jwt_hash, and error checks match filterDelegation().
+        val singlePayloadHop0 = actors.rootCredential.delegate(
+            signingKey = AsymmetricKey.anonymous(actors.holderKey, Algorithm.ES256),
+            nonce = "n-hop0",
+            audience = "https://agent.example.org",
+            delegatePayloads = listOf(
+                DelegatePayload.fromArrayDisclosure(
+                    arrayDisclosure = payload0Disc,
+                    disclosures = listOf(merchant1Disc, merchant2Disc),
+                )
+            ),
+            creationTime = actors.now - 2.seconds,
+        )
+        val twoHopIssuerHash = singlePayloadHop0.delegate(
+            signingKey = AsymmetricKey.anonymous(actors.agentKey, Algorithm.ES256),
+            nonce = "n-hop1",
+            audience = "https://merchant.example.org",
+            delegatePayloads = listOf(DelegatePayload.fromJsonObject(closedCheckoutMandate())),
+            useIssuerJwtHash = true,
+            creationTime = actors.now,
+        )
+        val filteredIntermediate = twoHopIssuerHash.filterDelegatePayload(hopIndex = 0) { path, _ ->
+            path == buildJsonArray {
+                add("allowed_merchants")
+                add(0)
+            }
+        }
+        val verifiedTwoHop = DelegatedSdJwt.fromCompactSerialization(filteredIntermediate.compactSerialization).verify(
+            issuerKey = actors.issuer.privateKey.publicKey,
+            checkNonce = { it == "n-hop1" },
+            checkAudience = { it == "https://merchant.example.org" },
+            checkCreationTime = { it == actors.now },
+        )
+        assertEquals(
+            JsonArray(listOf(merchant1)),
+            verifiedTwoHop.delegations[0].delegatePayloads.single()["allowed_merchants"]!!.jsonArray,
+        )
+
+        assertFailsWithMessage<IllegalArgumentException>("out of bounds") {
+            twoHopIssuerHash.filterDelegatePayload(hopIndex = 2) { _, _ -> true }
+        }
+        val keyBound = singlePayloadHop0.present(
+            signingKey = AsymmetricKey.anonymous(actors.agentKey, Algorithm.ES256),
+            nonce = "n-kb",
+            audience = "https://merchant.example.org",
+            creationTime = actors.now,
+        )
+        assertFailsWithMessage<IllegalStateException>("Cannot filter the final delegation hop") {
+            keyBound.filterDelegatePayload { _, _ -> true }
+        }
+    }
+
     /**
      * **ELI5 — Stapling a pre-sealed mandate with selectively hideable inner fields:**
      *
